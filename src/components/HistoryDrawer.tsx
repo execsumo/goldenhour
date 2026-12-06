@@ -1,6 +1,6 @@
-import { useState, useEffect, useCallback, useRef, memo } from 'react';
+import { useState, useEffect, useCallback, useRef, useImperativeHandle, memo } from 'react';
 import { Download, X, Clock, RotateCcw, ImageIcon, PanelRightOpen, PanelRightClose, ArrowUpFromLine, Loader2, Cloud, Monitor, Cog, Copy, Check } from 'lucide-react';
-import { HistoryEntry, COMFYUI_SAMPLER_OPTIONS, REMIX_RESTORE_OPTIONS, RemixRestoreKey, RemixRestoreMask } from '../types';
+import { HistoryEntry, COMFYUI_SAMPLER_OPTIONS, REMIX_RESTORE_OPTIONS, RemixRestoreKey, RemixRestoreMask, canUpscaleResolution } from '../types';
 import { getImageBlob, getUpscaledBlob, getReferenceBlob } from '../utils/storage';
 import { getRemixRestore, setRemixRestore } from '../utils/settings';
 import { backendSupportsFeature } from '../utils/backendProvider';
@@ -19,6 +19,13 @@ interface HistoryDrawerProps {
   onClearAll: () => void;
   onUpscaleRecord: (recordId: string) => Promise<void>;
   showToast: (message: string, type?: 'error' | 'success' | 'info', action?: ToastAction) => void;
+  /** React 19 passes this as a regular prop; see HistoryDrawerHandle. */
+  ref?: React.Ref<HistoryDrawerHandle>;
+}
+
+/** Imperative surface for the header's "download all" button. */
+export interface HistoryDrawerHandle {
+  downloadAll: () => void;
 }
 
 // ─── File System Access ──────────────────────────────────────────────────────
@@ -68,7 +75,7 @@ function getRecordScaleLabel(
 
 /** Upscalable if it has no upscaled copy yet and is small enough to be worth it. */
 function canUpscaleEntry(entry: HistoryEntry): boolean {
-  return !entry.hasUpscaled && ['512', '1k'].includes(entry.settings.resolution);
+  return !entry.hasUpscaled && canUpscaleResolution(entry.settings.resolution);
 }
 
 // ─── Row ─────────────────────────────────────────────────────────────────────
@@ -141,12 +148,11 @@ export default function HistoryDrawer({
   open,
   history,
   upscaleScale,
-  onClose,
   onReusePrompt,
   onDelete,
-  onClearAll,
   onUpscaleRecord,
   showToast,
+  ref,
 }: HistoryDrawerProps) {
   // The row the modal is showing. All of its metadata is already in `history`;
   // only the image payloads are fetched, and only for this one record.
@@ -460,13 +466,11 @@ export default function HistoryDrawer({
     }
   }, [history, upscaleScale, showToast]);
 
-  // Download-all from the header button. Depends on the memoized handler rather
-  // than on `history`, so it stops re-subscribing on every history change.
-  useEffect(() => {
-    const handler = () => handleDownloadAll();
-    window.addEventListener('downloadAllHistory', handler);
-    return () => window.removeEventListener('downloadAllHistory', handler);
-  }, [handleDownloadAll]);
+  // Download-all from the header button. Exposed imperatively instead of via a
+  // window CustomEvent, so the wiring is visible in the type system.
+  useImperativeHandle(ref, () => ({
+    downloadAll: () => handleDownloadAll(),
+  }), [handleDownloadAll]);
 
   // `confirmDeleteId` is mirrored into a ref so `handleDelete` can stay
   // referentially stable -- HistoryRow is memoized and would re-render every row
@@ -753,6 +757,11 @@ export default function HistoryDrawer({
                 <div className="flex items-center gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                   <Clock size={11} />
                   {new Date(expandedEntry.timestamp).toLocaleString()}
+                  {expandedBlob && (
+                    <span title="Stored image size">
+                      · {(expandedBlob.size / (1024 * 1024)).toFixed(1)} MB
+                    </span>
+                  )}
                 </div>
 
                 {expandedRefUrl && (

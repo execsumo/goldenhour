@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Settings, PanelLeftOpen, PanelLeftClose, Sun, Moon, Download, Cloud, Monitor } from 'lucide-react';
+import { Settings, PanelLeftOpen, PanelLeftClose, Sun, Moon, Download, Cloud, Monitor, RefreshCw } from 'lucide-react';
 import {
   Resolution,
   AspectRatio,
@@ -17,20 +17,22 @@ import {
   ComfyProgress,
   QueueItem,
   PromptMode,
-  QueueItemStatus,
+  canUpscaleResolution,
 } from './types';
-import { getApiKey, getBackend, setBackend, getResolution, setResolution, getAspectRatio, setAspectRatio, getAutoUpscale, setAutoUpscale, getClips, addClip as addClipToStorage, removeClip as removeClipFromStorage, getComfySteps, setComfySteps, getComfySampler, setComfySampler, getComfyUIConfig, getComfyLora, setComfyLora, getComfyLoraStrength, setComfyLoraStrength, getComfyCfg, setComfyCfg, getComfyDiffusionModel, setComfyDiffusionModel, getComfyClipModel, setComfyClipModel, getComfySeedMode, setComfySeedMode, getComfySeed, setComfySeed, clampSeed, getRemixRestore, getComfyModelProfileOverrides, setComfyModelProfileOverride } from './utils/settings';
+import { getApiKey, getBackend, setBackend as persistBackend, getResolution, setResolution as persistResolution, getAspectRatio, setAspectRatio as persistAspectRatio, getAutoUpscale, setAutoUpscale as persistAutoUpscale, getClips, addClip as addClipToStorage, removeClip as removeClipFromStorage, getComfySteps, setComfySteps as persistComfySteps, getComfySampler, setComfySampler as persistComfySampler, getComfyUIConfig, getComfyLora, setComfyLora as persistComfyLora, getComfyLoraStrength, setComfyLoraStrength as persistComfyLoraStrength, getComfyCfg, setComfyCfg as persistComfyCfg, getComfyDiffusionModel, setComfyDiffusionModel as persistComfyDiffusionModel, getComfyClipModel, setComfyClipModel as persistComfyClipModel, getComfySeedMode, setComfySeedMode as persistComfySeedMode, getComfySeed, setComfySeed as persistComfySeed, clampSeed, getRemixRestore, getComfyModelProfileOverrides, setComfyModelProfileOverride, getHistoryLimit } from './utils/settings';
 import { resolveModelProfile } from './config';
-import { generateImageWithBackend, backendSupportsFeature } from './utils/backendProvider';
-import { initStorage, saveGeneration, setUpscaled, getAllHistoryEntries, getImageBlob, getReferenceBlob, deleteGeneration, clearAllGenerations, sweepOrphanBlobs, describeStorageError } from './utils/storage';
+import { generateImageWithBackend } from './utils/backendProvider';
+import { initStorage, saveGeneration, setUpscaled, getAllHistoryEntries, getImageBlob, getReferenceBlob, deleteGeneration, clearAllGenerations, sweepOrphanBlobs, describeStorageError, applyHistoryLimit } from './utils/storage';
 import { createThumbnailDataUrl, embedMetadataInPngBlob } from './utils/metadata';
 import { cropReferenceImage, upscaleImage } from './utils/image';
 import { downloadBlob } from './utils/blob';
-import { comfyuiUpscaleImageRTX, comfyuiGetLoras, comfyuiGetDiffusionModels, comfyuiGetClipModels, comfyuiGetVaes } from './utils/comfyui';
+import { comfyuiUpscaleImageRTX, comfyuiGetLoras, comfyuiGetDiffusionModels, comfyuiGetClipModels, comfyuiGetVaes, testConnection } from './utils/comfyui';
+import { usePersistentSetting } from './hooks/usePersistentSetting';
+import { useGenerationQueue, QueueRunContext, QueueRunOutcome } from './hooks/useGenerationQueue';
 import SettingsModal from './components/SettingsModal';
 import PromptWorkspace from './components/PromptWorkspace';
 import GenerationDisplay from './components/GenerationDisplay';
-import HistoryDrawer from './components/HistoryDrawer';
+import HistoryDrawer, { HistoryDrawerHandle } from './components/HistoryDrawer';
 import Toast, { ToastAction } from './components/Toast';
 import QueuePanel from './components/QueuePanel';
 import { parsePromptList, applyClipModifiers, estimateBatchCost, MAX_BATCH_PROMPTS } from './utils/batch';
@@ -40,20 +42,24 @@ function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(() => localStorage.getItem('goldenHour_historyOpen') !== 'false');
   const [hasApiKey, setHasApiKey] = useState(false);
-  const [activeBackend, setActiveBackend] = useState<BackendType>(() => getBackend());
   const [themeMode, setThemeMode] = useState<'system' | 'dark' | 'light'>(() => {
     const stored = localStorage.getItem('goldenHour_theme') || localStorage.getItem('nanoBanana_theme');
     return stored === 'dark' || stored === 'light' ? stored : 'system';
   });
 
+  // Settings that live in React state *and* localStorage. usePersistentSetting
+  // collapses the old paired useState + storage-setter into one setter that
+  // can't drift.
+  const [activeBackend, setActiveBackend] = usePersistentSetting<BackendType>(getBackend, persistBackend);
+  const [resolution, setResolution] = usePersistentSetting<Resolution>(getResolution, persistResolution);
+  const [aspectRatio, setAspectRatio] = usePersistentSetting<AspectRatio>(getAspectRatio, persistAspectRatio);
+  const [autoUpscale, setAutoUpscale] = usePersistentSetting<boolean>(getAutoUpscale, persistAutoUpscale);
+
   const [prompt, setPrompt] = useState('');
   const [numberOfImages, setNumberOfImages] = useState(1);
-  const [resolution, setResolution_] = useState<Resolution>(() => getResolution() as Resolution);
-  const [aspectRatio, setAspectRatio_] = useState<AspectRatio>(() => getAspectRatio() as AspectRatio);
   const [refImage, setRefImage] = useState<Blob | null>(null);
   const [refCropArea, setRefCropArea] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
 
-  const [isGenerating, setIsGenerating] = useState(false);
   const [comfyProgress, setComfyProgress] = useState<ComfyProgress | null>(null);
   const [currentImages, setCurrentImages] = useState<Blob[]>([]);
   const [currentUpscaledImages, setCurrentUpscaledImages] = useState<(Blob | undefined)[]>([]);
@@ -63,20 +69,19 @@ function App() {
   const [currentRecordIds, setCurrentRecordIds] = useState<string[]>([]);
   const [currentSettings, setCurrentSettings] = useState<GenerationSettings | null>(null);
   const [canUpscale, setCanUpscale] = useState(false);
-  const [autoUpscale, setAutoUpscale_] = useState(() => getAutoUpscale());
 
-  const [comfySteps, setComfySteps_] = useState(() => getComfySteps());
-  const [comfySampler, setComfySampler_] = useState<ComfyUISampler>(() => getComfySampler());
-  const [comfyLora, setComfyLora_] = useState(() => getComfyLora());
-  const [comfyLoraStrength, setComfyLoraStrength_] = useState(() => getComfyLoraStrength());
-  const [comfyCfg, setComfyCfg_] = useState(() => getComfyCfg());
-  const [comfyDiffusionModel, setComfyDiffusionModel_] = useState(() => getComfyDiffusionModel());
+  const [comfySteps, setComfySteps] = usePersistentSetting<number>(getComfySteps, persistComfySteps);
+  const [comfySampler, setComfySampler] = usePersistentSetting<ComfyUISampler>(getComfySampler, persistComfySampler);
+  const [comfyLora, setComfyLora] = usePersistentSetting<string>(getComfyLora, persistComfyLora);
+  const [comfyLoraStrength, setComfyLoraStrength] = usePersistentSetting<number>(getComfyLoraStrength, persistComfyLoraStrength);
+  const [comfyCfg, setComfyCfg] = usePersistentSetting<number>(getComfyCfg, persistComfyCfg);
+  const [comfyDiffusionModel, setComfyDiffusionModel] = usePersistentSetting<string>(getComfyDiffusionModel, persistComfyDiffusionModel);
   // Tracks which ModelProfile family is active so steps/cfg/sampler edits get
   // remembered per family (see applyModelProfileDefaults below).
   const activeProfileIdRef = useRef<string | null>(resolveModelProfile(getComfyDiffusionModel())?.id ?? null);
-  const [comfyClipModel, setComfyClipModel_] = useState(() => getComfyClipModel());
-  const [comfySeedMode, setComfySeedMode_] = useState<'random' | 'fixed'>(() => getComfySeedMode());
-  const [comfySeed, setComfySeed_] = useState<number>(() => getComfySeed());
+  const [comfyClipModel, setComfyClipModel] = usePersistentSetting<string>(getComfyClipModel, persistComfyClipModel);
+  const [comfySeedMode, setComfySeedMode] = usePersistentSetting<'random' | 'fixed'>(getComfySeedMode, persistComfySeedMode);
+  const [comfySeed, setComfySeed] = usePersistentSetting<number>(getComfySeed, persistComfySeed);
   const [lastUsedSeed, setLastUsedSeed] = useState<number | null>(null);
   // Held in state rather than read per render. getComfyUIConfig() is a
   // localStorage read plus a JSON.parse, and this used to sit in the render body
@@ -108,38 +113,10 @@ function App() {
 
   const lastSettingsRef = useRef<GenerationSettings | null>(null);
   const hasGenerated = useRef(false);
-  const queueRef = useRef<QueueItem[]>([]);
-  const isProcessingQueueRef = useRef(false);
-  const runningAbortControllerRef = useRef<AbortController | null>(null);
-  const [queueCount, setQueueCount] = useState(0);
-  const [queueItems, setQueueItems] = useState<QueueItem[]>([]);
+  const historyDrawerRef = useRef<HistoryDrawerHandle>(null);
 
   const [promptMode, setPromptMode] = useState<PromptMode>('single');
   const [batchText, setBatchText] = useState('');
-
-  // beforeunload protection
-  useEffect(() => {
-    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      const hasActive = queueRef.current.some(i => i.status === 'pending' || i.status === 'running');
-      if (hasActive) {
-        e.preventDefault();
-        e.returnValue = '';
-      }
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, []);
-
-  // sync state with queueRef changes
-  const syncQueue = useCallback(() => {
-    setQueueItems([...queueRef.current]);
-    setQueueCount(queueRef.current.filter(i => i.status === 'pending').length);
-  }, []);
-
-  useEffect(() => {
-    setHasApiKey(!!getApiKey());
-    loadHistory();
-  }, []);
 
   useEffect(() => {
     const media = window.matchMedia('(prefers-color-scheme: dark)');
@@ -182,26 +159,32 @@ function App() {
     setComfyModelProfileOverride(profile.id, values);
 
     if (values.steps !== undefined) {
-      setComfySteps_(values.steps);
       setComfySteps(values.steps);
     }
     if (values.cfg !== undefined) {
-      setComfyCfg_(values.cfg);
       setComfyCfg(values.cfg);
     }
     if (values.sampler !== undefined) {
-      setComfySampler_(values.sampler);
       setComfySampler(values.sampler);
     }
     if (values.clipModel !== undefined
       && (installedClipModels.length === 0 || installedClipModels.includes(values.clipModel))) {
-      setComfyClipModel_(values.clipModel);
       setComfyClipModel(values.clipModel);
     }
-  }, []);
+  }, [setComfySteps, setComfyCfg, setComfySampler, setComfyClipModel]);
 
   const fetchComfyAssets = useCallback(async () => {
     const config = getComfyUIConfig();
+    // Probe reachability first: every comfyuiGetX below swallows its own
+    // errors into empty lists, so "all lists empty" was indistinguishable
+    // from "host unreachable". A failed probe means the controls can't be
+    // populated and the header chip offers a retry.
+    const conn = await testConnection(config);
+    if (!conn.ok) {
+      setComfyConnection('error');
+      return;
+    }
+    setComfyConnection('ok');
     try {
       const [loras, diffModels, clipModels, vaes] = await Promise.all([
         comfyuiGetLoras(config),
@@ -228,7 +211,6 @@ function App() {
           }
         }
         if (nextClip !== storedClip) {
-          setComfyClipModel_(nextClip);
           setComfyClipModel(nextClip);
         }
       }
@@ -245,7 +227,6 @@ function App() {
           }
         }
         if (nextDiff !== storedDiff) {
-          setComfyDiffusionModel_(nextDiff);
           setComfyDiffusionModel(nextDiff);
         }
         // Runs after the CLIP fallback above so a family-specific default
@@ -259,7 +240,7 @@ function App() {
     } catch (err) {
       console.error('Failed to fetch ComfyUI assets:', err);
     }
-  }, [applyModelProfileDefaults]);
+  }, [applyModelProfileDefaults, setComfyClipModel, setComfyDiffusionModel]);
 
   useEffect(() => {
     if (activeBackend === 'comfyui') {
@@ -267,82 +248,61 @@ function App() {
     }
   }, [activeBackend, fetchComfyAssets]);
 
-  const handleAutoUpscaleChange = useCallback((v: boolean) => {
-    setAutoUpscale_(v);
-    setAutoUpscale(v);
-  }, []);
-
-  const setThemeModeAndPersist = useCallback((mode: 'system' | 'dark' | 'light') => {
-    setThemeMode(mode);
-    if (mode === 'system') {
-      localStorage.removeItem('goldenHour_theme');
-    } else {
-      localStorage.setItem('goldenHour_theme', mode);
-    }
-  }, []);
-
-  const handleResolutionChange = useCallback((v: Resolution) => {
-    setResolution_(v);
-    setResolution(v);
-  }, []);
-
-  const handleAspectRatioChange = useCallback((v: AspectRatio) => {
-    setAspectRatio_(v);
-    setAspectRatio(v);
-  }, []);
-
   const handleComfyStepsChange = useCallback((v: number) => {
-    setComfySteps_(v);
     setComfySteps(v);
     if (activeProfileIdRef.current) setComfyModelProfileOverride(activeProfileIdRef.current, { steps: v });
-  }, []);
+  }, [setComfySteps]);
 
   const handleComfySamplerChange = useCallback((v: ComfyUISampler) => {
-    setComfySampler_(v);
     setComfySampler(v);
     if (activeProfileIdRef.current) setComfyModelProfileOverride(activeProfileIdRef.current, { sampler: v });
-  }, []);
-
-  const handleComfyLoraChange = useCallback((v: string) => {
-    setComfyLora_(v);
-    setComfyLora(v);
-  }, []);
-
-  const handleComfyLoraStrengthChange = useCallback((v: number) => {
-    setComfyLoraStrength_(v);
-    setComfyLoraStrength(v);
-  }, []);
+  }, [setComfySampler]);
 
   const handleComfyCfgChange = useCallback((v: number) => {
-    setComfyCfg_(v);
     setComfyCfg(v);
     if (activeProfileIdRef.current) setComfyModelProfileOverride(activeProfileIdRef.current, { cfg: v });
-  }, []);
+  }, [setComfyCfg]);
 
   const handleComfyDiffusionModelChange = useCallback((v: string) => {
-    setComfyDiffusionModel_(v);
     setComfyDiffusionModel(v);
     applyModelProfileDefaults(v, availableClipModels);
-  }, [applyModelProfileDefaults, availableClipModels]);
+  }, [setComfyDiffusionModel, applyModelProfileDefaults, availableClipModels]);
 
   const handleComfyClipModelChange = useCallback((v: string) => {
-    setComfyClipModel_(v);
     setComfyClipModel(v);
     if (activeProfileIdRef.current) setComfyModelProfileOverride(activeProfileIdRef.current, { clipModel: v });
-  }, []);
-
-  const handleComfySeedModeChange = useCallback((v: 'random' | 'fixed') => {
-    setComfySeedMode_(v);
-    setComfySeedMode(v);
-  }, []);
+  }, [setComfyClipModel]);
 
   const handleComfySeedChange = useCallback((v: number) => {
-    const clamped = clampSeed(v);
-    setComfySeed_(clamped);
-    setComfySeed(clamped);
+    setComfySeed(clampSeed(v));
+  }, [setComfySeed]);
+
+  const showToast = useCallback((
+    message: string,
+    type: 'error' | 'success' | 'info' = 'info',
+    action?: ToastAction
+  ) => {
+    // Keep sticky errors visible until dismissed; export progress/success toasts
+    // must not replace an error before the user has a chance to read it.
+    if (toastVisibleRef.current && toastTypeRef.current === 'error' && type !== 'error') return;
+    toastVisibleRef.current = true;
+    toastTypeRef.current = type;
+    setToastMessage(message);
+    setToastType(type);
+    setToastAction(action ?? null);
+    setToastVisible(true);
   }, []);
 
-  const loadHistory = async () => {
+  // Stable identity matters here: Toast's auto-dismiss effect depends on
+  // onDismiss, so an inline arrow restarted the 5s timer on every App render and
+  // the toast could hang around indefinitely.
+  const hideToast = useCallback(() => {
+    toastVisibleRef.current = false;
+    setToastVisible(false);
+    setToastAction(null);
+  }, []);
+
+  const loadHistory = useCallback(async () => {
     // initStorage runs the legacy import and the one-shot Blob migration, and is
     // memoized -- every other storage call awaits the same promise, so nothing
     // can race it.
@@ -373,37 +333,41 @@ function App() {
     }
     // Reclaim payload keys left behind by an interrupted delete. Best effort.
     sweepOrphanBlobs().catch(() => {});
-  };
+  }, [showToast]);
 
-  const showToast = useCallback((
-    message: string,
-    type: 'error' | 'success' | 'info' = 'info',
-    action?: ToastAction
-  ) => {
-    // Keep sticky errors visible until dismissed; export progress/success toasts
-    // must not replace an error before the user has a chance to read it.
-    if (toastVisibleRef.current && toastTypeRef.current === 'error' && type !== 'error') return;
-    toastVisibleRef.current = true;
-    toastTypeRef.current = type;
-    setToastMessage(message);
-    setToastType(type);
-    setToastAction(action ?? null);
-    setToastVisible(true);
+  useEffect(() => {
+    setHasApiKey(!!getApiKey());
+    void loadHistory();
+  }, [loadHistory]);
+
+  // Retention: apply the configured history limit once at startup. Settings
+  // re-applies it whenever the user changes the limit.
+  useEffect(() => {
+    applyHistoryLimit(getHistoryLimit())
+      .then((removed) => {
+        if (removed > 0) {
+          showToast(`History limit applied — removed ${removed} oldest record${removed === 1 ? '' : 's'}`, 'info');
+          void loadHistory();
+        }
+      })
+      .catch(() => {});
+  }, [loadHistory, showToast]);
+
+
+  const handleBackendChange = setActiveBackend;
+
+  const setThemeModeAndPersist = useCallback((mode: 'system' | 'dark' | 'light') => {
+    setThemeMode(mode);
+    if (mode === 'system') {
+      localStorage.removeItem('goldenHour_theme');
+    } else {
+      localStorage.setItem('goldenHour_theme', mode);
+    }
   }, []);
 
-  // Stable identity matters here: Toast's auto-dismiss effect depends on
-  // onDismiss, so an inline arrow restarted the 5s timer on every App render and
-  // the toast could hang around indefinitely.
-  const hideToast = useCallback(() => {
-    toastVisibleRef.current = false;
-    setToastVisible(false);
-    setToastAction(null);
-  }, []);
-
-  const handleBackendChange = useCallback((b: BackendType) => {
-    setActiveBackend(b);
-    setBackend(b);
-  }, []);
+  // ComfyUI reachability, surfaced as a header chip (#7). 'unknown' until the
+  // first probe completes; the chip only renders for the comfyui backend.
+  const [comfyConnection, setComfyConnection] = useState<'unknown' | 'ok' | 'error'>('unknown');
 
   // Declared before the callbacks that list it as a dependency -- a `const` read
   // in a dep array is evaluated during render, not deferred like the body.
@@ -427,214 +391,150 @@ function App() {
     return upscaled ? { blob: upscaled, mechanism: 'Browser Canvas', scale: 2 } : null;
   }, [activeBackend, comfyConfig, showToast]);
 
-  const processQueue = useCallback(async () => {
-    if (isProcessingQueueRef.current) return;
-    isProcessingQueueRef.current = true;
-    setIsGenerating(true);
-
-    let drainBatchIds = new Set<string>();
-    let drainFailed = 0;
-    let drainDone = 0;
-    let drainImageFailures = 0;
-    let drainFirstImageFailure = '';
+  // Runs one queue item end-to-end: generation, persistence, display state,
+  // auto-upscale, cost. Status transitions, batch accounting, and the standard
+  // toasts live in useGenerationQueue -- this only reports what happened.
+  const runQueueItem = useCallback(async (
+    item: QueueItem,
+    { signal, onProgress }: QueueRunContext
+  ): Promise<QueueRunOutcome> => {
+    const settings = item.settings;
+    lastSettingsRef.current = settings;
 
     try {
-      while (true) {
-        const itemIndex = queueRef.current.findIndex(i => i.status === 'pending');
-        if (itemIndex === -1) break;
-
-        const item = queueRef.current[itemIndex];
-        item.status = 'running';
-        const controller = new AbortController();
-        runningAbortControllerRef.current = controller;
-        syncQueue();
-
-        const settings = item.settings;
-        lastSettingsRef.current = settings;
-
-        const onProgress = (p: ComfyProgress) => {
+      const result = await generateImageWithBackend(settings, signal, {
+        onProgress: (p) => {
           setComfyProgress(p);
-          let percent: number | undefined;
-          if (p.phase === 'queued') {
-            percent = 0;
-          } else if (p.phase === 'finishing') {
-            percent = 100;
-          } else if (p.step !== undefined && p.maxSteps !== undefined && p.maxSteps > 0) {
-            percent = Math.round((p.step / p.maxSteps) * 100);
-          }
-          item.progress = percent;
-          syncQueue();
+          onProgress(p);
+        },
+      });
+
+      const savedSettings: GenerationSettings = { ...settings };
+      if (result.comfyVae !== undefined) savedSettings.comfyVae = result.comfyVae;
+      else if (settings.backend === 'comfyui') delete savedSettings.comfyVae;
+      delete savedSettings.comfyAvailableVaes;
+      if (result.seed !== undefined) {
+        savedSettings.seed = result.seed;
+        setLastUsedSeed(result.seed);
+      }
+      lastSettingsRef.current = savedSettings;
+
+      const newRecords: GenerationRecord[] = [];
+      const newImages: Blob[] = [];
+
+      for (const image of result.images) {
+        const record: GenerationRecord = {
+          id: `gen-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: new Date().toISOString(),
+          settings: savedSettings,
+          image,
+          thumbnailDataUrl: await createThumbnailDataUrl(image),
+          backend: settings.backend,
         };
+        newRecords.push(record);
+        newImages.push(image);
+      }
 
+      // A successful generation stays visible even when the browser cannot
+      // persist one of its records (for example, after storage quota is full).
+      const newEntries: HistoryEntry[] = [];
+      const savedRecordIds = new Array(newRecords.length).fill('');
+      for (let i = 0; i < newRecords.length; i++) {
         try {
-          const result = await generateImageWithBackend(settings, controller.signal, { onProgress });
-          if (runningAbortControllerRef.current === controller) runningAbortControllerRef.current = null;
-          setComfyProgress(null);
-          item.progress = undefined;
-
-          const savedSettings: GenerationSettings = { ...settings };
-          if (result.comfyVae !== undefined) savedSettings.comfyVae = result.comfyVae;
-          else if (settings.backend === 'comfyui') delete savedSettings.comfyVae;
-          delete savedSettings.comfyAvailableVaes;
-          if (result.seed !== undefined) {
-            savedSettings.seed = result.seed;
-            setLastUsedSeed(result.seed);
-          }
-          lastSettingsRef.current = savedSettings;
-
-          const newRecords: GenerationRecord[] = [];
-          const newImages: Blob[] = [];
-
-          for (const image of result.images) {
-            const record: GenerationRecord = {
-              id: `gen-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-              timestamp: new Date().toISOString(),
-              settings: savedSettings,
-              image,
-              thumbnailDataUrl: await createThumbnailDataUrl(image),
-              backend: settings.backend,
-            };
-            newRecords.push(record);
-            newImages.push(image);
-          }
-
-          // A successful generation stays visible even when the browser cannot
-          // persist one of its records (for example, after storage quota is full).
-          const newEntries: HistoryEntry[] = [];
-          const savedRecordIds = new Array(newRecords.length).fill('');
-          for (let i = 0; i < newRecords.length; i++) {
-            try {
-              newEntries.push(await saveGeneration(newRecords[i]));
-              savedRecordIds[i] = newRecords[i].id;
-            } catch (saveErr) {
-              showToast(`Couldn't save to history: ${describeStorageError(saveErr)}`, 'error');
-            }
-          }
-
-          setCurrentImages(newImages);
-          setCurrentRecordIds(savedRecordIds);
-          setCurrentSettings(savedSettings);
-          const isUpscalable = ['512', '1k', '2k'].includes(settings.resolution);
-          setCanUpscale(isUpscalable);
-          // Newest-first for the drawer. Reverse a copy -- reversing newEntries in
-          // place mutates the array about to be spread.
-          const historyOrder = [...newEntries].reverse();
-          setHistory((prev) => [...historyOrder, ...prev]);
-          hasGenerated.current = true;
-
-          item.status = 'done';
-          item.thumbnailDataUrl = newRecords[0]?.thumbnailDataUrl;
-          if (item.batchId) {
-            drainDone++;
-            drainBatchIds.add(item.batchId);
-          }
-          syncQueue();
-
-          // Stopping a multi-image Gemini run keeps whatever already finished; the
-          // requests the user cancelled are not failures worth reporting.
-          if (controller.signal.aborted) {
-            showToast(`Stopped — kept ${result.images.length}/${settings.numberOfImages}`, 'info');
-          } else if (result.failures?.length) {
-            if (item.batchId) {
-              drainImageFailures += result.failures.length;
-              drainFirstImageFailure ||= result.failures[0];
-            } else {
-              showToast(
-                `Generated ${result.images.length}/${settings.numberOfImages} — ${result.failures.length} failed: ${result.failures[0]}`,
-                'error'
-              );
-            }
-          }
-          // Auto-upscale if enabled and resolution qualifies
-          // Always run as a separate step after generation (not in-graph)
-          if (autoUpscale && isUpscalable) {
-            const upscaledResults: (Blob | undefined)[] = [];
-            const upscaleScales: (number | undefined)[] = [];
-            const updatedEntries = new Map<string, HistoryEntry>();
-
-            for (let i = 0; i < newImages.length; i++) {
-              try {
-                const upscaledObj = await performUpscale(newImages[i]);
-                upscaledResults.push(upscaledObj?.blob);
-                upscaleScales.push(upscaledObj?.scale);
-
-                if (upscaledObj && savedRecordIds[i]) {
-                  // Persist the upscaled version to the record
-                  const entry = await setUpscaled(savedRecordIds[i], upscaledObj.blob, upscaledObj.mechanism, upscaledObj.scale);
-                  if (entry) updatedEntries.set(entry.id, entry);
-                }
-              } catch (upscaleErr: any) {
-                console.error('Auto-upscale failed for image', i, upscaleErr);
-                upscaledResults.push(undefined);
-                upscaleScales.push(undefined);
-              }
-            }
-            // One update for the whole batch. This used to fire a separate
-            // update per image, making the drawer flicker and drop records
-            // because React would batch the state updates and only see the
-            // last one.
-            if (updatedEntries.size > 0) {
-              setHistory((prev) => prev.map((r) => updatedEntries.get(r.id) ?? r));
-            }
-            setCurrentUpscaledImages(upscaledResults);
-            setCurrentUpscaleScales(upscaleScales);
-          } else {
-            setCurrentUpscaledImages(new Array(newImages.length).fill(undefined));
-            setCurrentUpscaleScales(new Array(newImages.length).fill(undefined));
-          }
-          if (result.warnings?.length) showToast(result.warnings.join(' '), 'info');
-
-          // Only track cost for Gemini backend (ComfyUI is free/local)
-          if (settings.backend === 'gemini') {
-            const resKey = settings.resolution as Resolution;
-            const cost = (COST_PER_IMAGE[resKey]?.cost || 0) * result.images.length;
-            setSession((prev) => ({
-              totalCost: prev.totalCost + cost,
-              imageCount: prev.imageCount + result.images.length,
-            }));
-          } else {
-            setSession((prev) => ({
-              ...prev,
-              imageCount: prev.imageCount + result.images.length,
-            }));
-          }
-        } catch (err: any) {
-          if (runningAbortControllerRef.current === controller) runningAbortControllerRef.current = null;
-          setComfyProgress(null);
-          item.progress = undefined;
-          const cancelled = controller.signal.aborted || err?.name === 'AbortError';
-          item.status = cancelled ? 'cancelled' : 'failed';
-          item.error = cancelled ? undefined : (err.message || 'Generation failed');
-          if (item.batchId && !cancelled) {
-            drainFailed++;
-            drainBatchIds.add(item.batchId);
-          }
-          syncQueue();
-
-          if (!cancelled && !item.batchId) {
-            showToast(err.message || 'Generation failed', 'error');
-          }
+          newEntries.push(await saveGeneration(newRecords[i]));
+          savedRecordIds[i] = newRecords[i].id;
+        } catch (saveErr) {
+          showToast(`Couldn't save to history: ${describeStorageError(saveErr)}`, 'error');
         }
       }
+
+      setCurrentImages(newImages);
+      setCurrentRecordIds(savedRecordIds);
+      setCurrentSettings(savedSettings);
+      setCanUpscale(canUpscaleResolution(settings.resolution));
+      // Newest-first for the drawer. Reverse a copy -- reversing newEntries in
+      // place mutates the array about to be spread.
+      const historyOrder = [...newEntries].reverse();
+      setHistory((prev) => [...historyOrder, ...prev]);
+      hasGenerated.current = true;
+
+      item.thumbnailDataUrl = newRecords[0]?.thumbnailDataUrl;
+
+      // Auto-upscale if enabled and resolution qualifies
+      // Always run as a separate step after generation (not in-graph)
+      if (autoUpscale && canUpscaleResolution(settings.resolution)) {
+        const upscaledResults: (Blob | undefined)[] = [];
+        const upscaleScales: (number | undefined)[] = [];
+        const updatedEntries = new Map<string, HistoryEntry>();
+
+        for (let i = 0; i < newImages.length; i++) {
+          try {
+            const upscaledObj = await performUpscale(newImages[i]);
+            upscaledResults.push(upscaledObj?.blob);
+            upscaleScales.push(upscaledObj?.scale);
+
+            if (upscaledObj && savedRecordIds[i]) {
+              // Persist the upscaled version to the record
+              const entry = await setUpscaled(savedRecordIds[i], upscaledObj.blob, upscaledObj.mechanism, upscaledObj.scale);
+              if (entry) updatedEntries.set(entry.id, entry);
+            }
+          } catch (upscaleErr: any) {
+            console.error('Auto-upscale failed for image', i, upscaleErr);
+            upscaledResults.push(undefined);
+            upscaleScales.push(undefined);
+          }
+        }
+        // One update for the whole batch. This used to fire a separate
+        // update per image, making the drawer flicker and drop records
+        // because React would batch the state updates and only see the
+        // last one.
+        if (updatedEntries.size > 0) {
+          setHistory((prev) => prev.map((r) => updatedEntries.get(r.id) ?? r));
+        }
+        setCurrentUpscaledImages(upscaledResults);
+        setCurrentUpscaleScales(upscaleScales);
+      } else {
+        setCurrentUpscaledImages(new Array(newImages.length).fill(undefined));
+        setCurrentUpscaleScales(new Array(newImages.length).fill(undefined));
+      }
+
+      // Only track cost for Gemini backend (ComfyUI is free/local)
+      if (settings.backend === 'gemini') {
+        const resKey = settings.resolution as Resolution;
+        const cost = (COST_PER_IMAGE[resKey]?.cost || 0) * result.images.length;
+        setSession((prev) => ({
+          totalCost: prev.totalCost + cost,
+          imageCount: prev.imageCount + result.images.length,
+        }));
+      } else {
+        setSession((prev) => ({
+          ...prev,
+          imageCount: prev.imageCount + result.images.length,
+        }));
+      }
+
+      return {
+        aborted: signal.aborted,
+        imageCount: result.images.length,
+        requestedCount: settings.numberOfImages,
+        failures: result.failures,
+        warnings: result.warnings,
+      };
     } finally {
-      if (drainBatchIds.size > 0) {
-        if (drainFailed === 0 && drainImageFailures === 0) {
-          showToast(`Batch finished: ${drainDone} done, 0 failed`, 'success');
-        } else {
-          const failureCount = drainFailed + drainImageFailures;
-          const detail = drainFirstImageFailure ? `: ${drainFirstImageFailure}` : '';
-          showToast(`Batch finished: ${drainDone} done, ${failureCount} failed${detail}`, 'error');
-        }
-      }
-
-      // Must run on every path. Leaving these set pins the UI in its generating
-      // state forever, preventing the user from trying again.
       setComfyProgress(null);
-      isProcessingQueueRef.current = false;
-      setIsGenerating(false);
-      setQueueCount(0);
     }
-  }, [autoUpscale, performUpscale, showToast, syncQueue]);
+  }, [autoUpscale, performUpscale, showToast]);
+
+  const {
+    queueItems,
+    queueCount,
+    isGenerating,
+    enqueue,
+    removeQueueItem,
+    clearQueue,
+    cancelRunning,
+    retryFailed,
+  } = useGenerationQueue({ runItem: runQueueItem, showToast });
 
   const buildBaseSettings = useCallback(async (): Promise<GenerationSettings | null> => {
     // Safe to click -- every storage call awaits the migration -- but a 10 MB
@@ -675,26 +575,13 @@ function App() {
     if (refImage) {
       try {
         base.referenceImage = await cropReferenceImage(refImage, refCropArea);
-      } catch (e) {
+      } catch {
         showToast('Failed to process reference image', 'error');
         return null;
       }
     }
     return base;
   }, [migration, activeBackend, numberOfImages, resolution, aspectRatio, refImage, refCropArea, autoUpscale, comfySteps, comfySampler, comfyLora, comfyLoraStrength, comfyCfg, comfyDiffusionModel, comfyClipModel, availableVaes, comfySeedMode, comfySeed, showToast]);
-
-  const enqueue = useCallback((prompts: string[], baseSettings: GenerationSettings, batchId?: string) => {
-    prompts.forEach((p) => {
-      queueRef.current.push({
-        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        batchId,
-        settings: { ...baseSettings, prompt: p, batchId },
-        status: 'pending'
-      });
-    });
-    syncQueue();
-    processQueue();
-  }, [syncQueue, processQueue]);
 
   const handleGenerate = useCallback(async (overrideSettings?: GenerationSettings) => {
     if (overrideSettings) {
@@ -704,13 +591,7 @@ function App() {
       }
       const settings = { ...overrideSettings };
       if (!settings.backend) settings.backend = activeBackend;
-      queueRef.current.push({
-        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        settings,
-        status: 'pending'
-      });
-      syncQueue();
-      processQueue();
+      enqueue([settings.prompt], settings);
       return;
     }
 
@@ -723,7 +604,7 @@ function App() {
     if (!base) return;
 
     enqueue([prompt], base);
-  }, [migration, activeBackend, prompt, buildBaseSettings, enqueue, showToast, syncQueue, processQueue]);
+  }, [migration, activeBackend, prompt, buildBaseSettings, enqueue, showToast]);
 
   const handleGenerateBatch = useCallback(async () => {
     const prompts = parsePromptList(batchText);
@@ -764,39 +645,6 @@ function App() {
     enqueue(modifiedPrompts, base, `batch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
   }, [batchText, activeClipIds, allClips, activeBackend, resolution, numberOfImages, buildBaseSettings, enqueue, showToast]);
 
-  const removeQueueItem = useCallback((id: string) => {
-    queueRef.current = queueRef.current.filter(i => i.id !== id || i.status !== 'pending');
-    syncQueue();
-  }, [syncQueue]);
-
-  const clearQueue = useCallback(() => {
-    queueRef.current = queueRef.current.filter(i => i.status === 'running');
-    syncQueue();
-  }, [syncQueue]);
-
-  const cancelRunning = useCallback(() => {
-    runningAbortControllerRef.current?.abort();
-  }, []);
-
-  const retryFailed = useCallback(() => {
-    const failedItems = queueRef.current.filter(i => i.status === 'failed');
-    if (failedItems.length === 0) return;
-
-    queueRef.current = queueRef.current.filter(i => i.status !== 'failed');
-
-    failedItems.forEach(item => {
-      queueRef.current.push({
-        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        batchId: item.batchId,
-        settings: { ...item.settings },
-        status: 'pending'
-      });
-    });
-
-    syncQueue();
-    processQueue();
-  }, [syncQueue, processQueue]);
-
   const handleRerun = useCallback(() => {
     if (lastSettingsRef.current) handleGenerate(lastSettingsRef.current);
   }, [handleGenerate]);
@@ -804,9 +652,7 @@ function App() {
   const handleNew = useCallback(() => {
     setPrompt('');
     setNumberOfImages(1);
-    setResolution_('512');
     setResolution('512');
-    setAspectRatio_('9:16');
     setAspectRatio('9:16');
     setRefImage(null);
     setRefCropArea(null);
@@ -817,7 +663,7 @@ function App() {
     setCurrentSettings(null);
     setCanUpscale(false);
     setActiveClipIds(new Set());
-  }, []);
+  }, [setResolution, setAspectRatio]);
 
   const handleUpscale = useCallback(async (index: number) => {
     const source = currentImages[index];
@@ -916,15 +762,15 @@ function App() {
     // These handlers update React state *and* persist. Calling the bare storage
     // setters here only wrote localStorage, so Remix left the controls unchanged.
     if (restore.resolution) {
-      handleResolutionChange(s.resolution);
+      setResolution(s.resolution);
       applied.resolution = s.resolution;
     }
     if (restore.aspectRatio) {
-      handleAspectRatioChange(s.aspectRatio);
+      setAspectRatio(s.aspectRatio);
       applied.aspectRatio = s.aspectRatio;
     }
     if (restore.autoUpscale && s.autoUpscale !== undefined) {
-      handleAutoUpscaleChange(s.autoUpscale);
+      setAutoUpscale(s.autoUpscale);
       applied.autoUpscale = s.autoUpscale;
     }
 
@@ -974,10 +820,10 @@ function App() {
     if (restore.comfyLora && s.comfyLora !== undefined) {
       const lora = s.comfyLora ?? 'none';
       if (lora === 'none' || availableLoras.length === 0 || availableLoras.includes(lora)) {
-        handleComfyLoraChange(lora);
+        setComfyLora(lora);
         applied.comfyLora = lora;
         if (s.comfyLoraStrength !== undefined) {
-          handleComfyLoraStrengthChange(s.comfyLoraStrength);
+          setComfyLoraStrength(s.comfyLoraStrength);
           applied.comfyLoraStrength = s.comfyLoraStrength;
         }
       } else {
@@ -986,7 +832,7 @@ function App() {
     }
 
     if (restore.seed && s.seed !== undefined) {
-      handleComfySeedModeChange('fixed');
+      setComfySeedMode('fixed');
       handleComfySeedChange(s.seed);
       applied.comfySeedMode = 'fixed';
       applied.comfySeed = s.seed;
@@ -1050,17 +896,17 @@ function App() {
     availableDiffusionModels,
     availableClipModels,
     handleBackendChange,
-    handleResolutionChange,
-    handleAspectRatioChange,
-    handleAutoUpscaleChange,
+    setResolution,
+    setAspectRatio,
+    setAutoUpscale,
     handleComfyStepsChange,
     handleComfySamplerChange,
     handleComfyCfgChange,
-    handleComfyLoraChange,
-    handleComfyLoraStrengthChange,
+    setComfyLora,
+    setComfyLoraStrength,
     handleComfyDiffusionModelChange,
     handleComfyClipModelChange,
-    handleComfySeedModeChange,
+    setComfySeedMode,
     handleComfySeedChange,
     showToast,
   ]);
@@ -1092,7 +938,7 @@ function App() {
           downloads++;
         }
       }
-    } catch (e) {
+    } catch {
       showToast('Failed to prepare the download', 'error');
       return;
     }
@@ -1162,6 +1008,29 @@ function App() {
             {activeBackend === 'gemini' ? <Cloud size={11} /> : <Monitor size={11} />}
             {activeBackend === 'gemini' ? 'Gemini' : 'ComfyUI'}
           </div>
+
+          {/* ComfyUI reachability chip (#7): green dot when the host answered
+              the probe, a retry button when it didn't. */}
+          {activeBackend === 'comfyui' && comfyConnection !== 'unknown' && (
+            comfyConnection === 'ok' ? (
+              <span
+                className="w-[7px] h-[7px] rounded-full shrink-0"
+                style={{ background: '#4ade80' }}
+                title="ComfyUI reachable"
+              />
+            ) : (
+              <button
+                onClick={() => fetchComfyAssets()}
+                className="flex items-center gap-1 text-[10px] font-medium px-2 py-1 rounded-full shrink-0"
+                style={{ color: '#f87171', background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.2)' }}
+                title="ComfyUI unreachable — click to retry"
+              >
+                <span className="w-[7px] h-[7px] rounded-full animate-pulse-soft" style={{ background: '#f87171' }} />
+                Offline
+                <RefreshCw size={10} />
+              </button>
+            )
+          )}
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -1181,10 +1050,7 @@ function App() {
 
           {history.length > 0 && (
             <button
-              onClick={() => {
-                const event = new CustomEvent('downloadAllHistory');
-                window.dispatchEvent(event);
-              }}
+              onClick={() => historyDrawerRef.current?.downloadAll()}
               className="icon-btn"
               title="Download all images"
             >
@@ -1239,6 +1105,7 @@ function App() {
       {/* ── Main Content ─────────────────────────────────────────────── */}
       <div className="flex flex-1 overflow-hidden">
         <HistoryDrawer
+          ref={historyDrawerRef}
           open={drawerOpen}
           history={history}
           upscaleScale={upscaleScale}
@@ -1261,9 +1128,9 @@ function App() {
               numberOfImages={numberOfImages}
               onNumberOfImagesChange={setNumberOfImages}
               resolution={resolution}
-              onResolutionChange={handleResolutionChange}
+              onResolutionChange={setResolution}
               aspectRatio={aspectRatio}
-              onAspectRatioChange={handleAspectRatioChange}
+              onAspectRatioChange={setAspectRatio}
               refImage={refImage}
               onRefImageChange={setRefImage}
               refCropArea={refCropArea}
@@ -1343,7 +1210,7 @@ function App() {
                 }
               }}
               autoUpscale={autoUpscale}
-              onAutoUpscaleChange={handleAutoUpscaleChange}
+              onAutoUpscaleChange={setAutoUpscale}
               upscaleScale={upscaleScale}
               onClearClips={() => setActiveClipIds(new Set())}
               activeBackend={activeBackend}
@@ -1352,9 +1219,9 @@ function App() {
               comfySampler={comfySampler}
               onComfySamplerChange={handleComfySamplerChange}
               comfyLora={comfyLora}
-              onComfyLoraChange={handleComfyLoraChange}
+              onComfyLoraChange={setComfyLora}
               comfyLoraStrength={comfyLoraStrength}
-              onComfyLoraStrengthChange={handleComfyLoraStrengthChange}
+              onComfyLoraStrengthChange={setComfyLoraStrength}
               availableLoras={availableLoras}
               comfyCfg={comfyCfg}
               onComfyCfgChange={handleComfyCfgChange}
@@ -1363,7 +1230,7 @@ function App() {
               comfyClipModel={comfyClipModel}
               onComfyClipModelChange={handleComfyClipModelChange}
               comfySeedMode={comfySeedMode}
-              onComfySeedModeChange={handleComfySeedModeChange}
+              onComfySeedModeChange={setComfySeedMode}
               comfySeed={comfySeed}
               onComfySeedChange={handleComfySeedChange}
               lastUsedSeed={lastUsedSeed}
@@ -1406,6 +1273,7 @@ function App() {
         onClearHistory={handleClearHistory}
         activeBackend={activeBackend}
         onBackendChange={handleBackendChange}
+        showToast={showToast}
       />
 
       <Toast
