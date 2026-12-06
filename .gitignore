@@ -12,9 +12,11 @@ dist/
 # TypeScript incremental build info
 *.tsbuildinfo
 
-# Compiled config artifacts (source of truth is vite.config.ts)
+# Compiled config artifacts (source of truth is the .ts versions)
 vite.config.js
 vite.config.d.ts
+vitest.config.js
+vitest.config.d.ts
 
 # Throwaway debug dumps
 ts_errors.txt
