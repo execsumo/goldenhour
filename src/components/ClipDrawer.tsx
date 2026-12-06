@@ -24,8 +24,6 @@ export default function ClipDrawer({
   const contentRef = useRef<HTMLDivElement>(null);
   const labelInputRef = useRef<HTMLInputElement>(null);
 
-  const activeCount = activeClipIds.size;
-
   useEffect(() => {
     if (addingCategory && labelInputRef.current) {
       labelInputRef.current.focus();

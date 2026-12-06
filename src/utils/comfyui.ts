@@ -261,7 +261,9 @@ async function executeWorkflowViaWebSocket(
         ws.onclose = null;
         try {
           ws.close();
-        } catch {}
+        } catch {
+          // Best effort: the socket is being torn down anyway.
+        }
         ws = null;
       }
     };
@@ -634,7 +636,7 @@ function clampSeed(seed: number): number {
 function prepareWorkflowDetailed(
   workflowTemplate: Record<string, any>,
   settings: GenerationSettings,
-  config?: ComfyUIConfig
+  _config?: ComfyUIConfig
 ): { workflow: Record<string, any>; warnings: string[]; usedVae?: string; seed?: number } {
   const workflow = JSON.parse(JSON.stringify(workflowTemplate));
   const warnings: string[] = [];

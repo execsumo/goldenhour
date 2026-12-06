@@ -190,7 +190,7 @@ export async function geminiGenerateImage(
           });
         } catch (err) {
           if (signal?.aborted) {
-            if (requestControl.isTimeout()) throw new Error('Gemini request timed out after 180 seconds');
+            if (requestControl.isTimeout()) throw new Error('Gemini request timed out after 180 seconds', { cause: err });
             throw abortError(signal);
           }
           if (attempt < 3 && err instanceof TypeError) {
@@ -243,7 +243,7 @@ export async function geminiGenerateImage(
       }
     } catch (err) {
       if (signal?.aborted) {
-        if (requestControl.isTimeout()) throw new Error('Gemini request timed out after 180 seconds');
+        if (requestControl.isTimeout()) throw new Error('Gemini request timed out after 180 seconds', { cause: err });
         throw abortError(signal);
       }
       throw err;
