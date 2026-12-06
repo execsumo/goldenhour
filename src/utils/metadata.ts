@@ -93,13 +93,29 @@ function findIendPos(pngData: Uint8Array): number {
   return -1;
 }
 
+/**
+ * The model name to embed. Gemini images were made by IMAGE_MODEL, but
+ * ComfyUI images were made by whatever diffusion model the workflow loaded --
+ * embedding the Gemini model name on a local generation is actively wrong for
+ * reproducibility.
+ */
+function resolveModelName(settings: GenerationSettings | HistorySettings): string {
+  if (settings.backend === 'comfyui') {
+    const diffusionModel = settings.comfyDiffusionModel;
+    return diffusionModel && diffusionModel !== 'none'
+      ? diffusionModel
+      : 'comfyui-workflow-default';
+  }
+  return IMAGE_MODEL;
+}
+
 function buildMetadataChunks(
   settings: GenerationSettings | HistorySettings,
   timestamp: string
 ): Uint8Array<ArrayBuffer>[] {
   const chunks: Uint8Array<ArrayBuffer>[] = [
     createTextChunk('prompt', settings.prompt),
-    createTextChunk('model', IMAGE_MODEL),
+    createTextChunk('model', resolveModelName(settings)),
     createTextChunk('resolution', settings.resolution),
     createTextChunk('aspect_ratio', settings.aspectRatio),
     createTextChunk('reference_image_used', settingsHaveReference(settings) ? 'true' : 'false'),
@@ -111,13 +127,24 @@ function buildMetadataChunks(
     if (settings.comfySteps !== undefined) {
       chunks.push(createTextChunk('comfy_steps', settings.comfySteps.toString()));
     }
+    if (settings.comfyCfg !== undefined) {
+      chunks.push(createTextChunk('comfy_cfg', settings.comfyCfg.toString()));
+    }
     if (settings.comfySampler) {
       chunks.push(createTextChunk('comfy_sampler', settings.comfySampler));
+    }
+    if (settings.comfyLora && settings.comfyLora !== 'none') {
+      const strength = settings.comfyLoraStrength ?? 1.0;
+      chunks.push(createTextChunk('comfy_lora', `${settings.comfyLora} @ ${strength}`));
     }
   }
 
   if (settings.seed !== undefined) {
     chunks.push(createTextChunk('seed', settings.seed.toString()));
+  }
+
+  if (settings.batchId) {
+    chunks.push(createTextChunk('batch_id', settings.batchId));
   }
 
   return chunks;

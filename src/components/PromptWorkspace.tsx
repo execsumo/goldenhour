@@ -29,6 +29,7 @@ import {
   ComfyUISampler,
   COMFYUI_SAMPLER_OPTIONS,
   PromptMode,
+  canUpscaleResolution,
 } from '../types';
 import { getApiKey, getTemplates, addTemplate, deleteTemplate } from '../utils/settings';
 import { enhancePrompt } from '../utils/api';
@@ -107,10 +108,8 @@ export default function PromptWorkspace({
   onAspectRatioChange,
   refImage,
   onRefImageChange,
-  refCropArea,
   onRefCropChange,
   isGenerating,
-  queueCount,
   hasGenerated,
   onGenerate,
   onRerun,
@@ -259,7 +258,7 @@ export default function PromptWorkspace({
   const showClips = backendSupportsFeature(activeBackend, 'clips');
   const showComfySettings = backendSupportsFeature(activeBackend, 'comfySettings');
 
-  const quickUpscaleToggle = ['512', '1k', '2k'].includes(resolution) ? (
+  const quickUpscaleToggle = canUpscaleResolution(resolution) ? (
     <div className="flex items-center justify-between py-1">
       <span className="label" style={{ marginBottom: 0 }}>
         Quick Upscale ({upscaleScale}x)

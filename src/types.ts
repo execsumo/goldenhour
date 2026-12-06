@@ -37,6 +37,17 @@ export const RESOLUTION_OPTIONS: { value: Resolution; label: string }[] = [
   { value: '4k', label: '4K' },
 ];
 
+/**
+ * Resolutions whose output is worth upscaling. Single source of truth: the
+ * output panel, the workspace toggle, and the history drawer all gate on this,
+ * so a resolution can't be upscales-able in one panel and not in another.
+ */
+export const UPSCALE_ELIGIBLE_RESOLUTIONS: Resolution[] = ['512', '1k', '2k'];
+
+export function canUpscaleResolution(resolution: string): boolean {
+  return UPSCALE_ELIGIBLE_RESOLUTIONS.includes(resolution as Resolution);
+}
+
 export const ASPECT_RATIO_OPTIONS: { value: AspectRatio; label: string }[] = [
   { value: '1:1',  label: '1:1 Square' },
   { value: '9:16', label: '9:16 Portrait' },
