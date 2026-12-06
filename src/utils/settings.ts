@@ -1,4 +1,4 @@
-import { PromptTemplate, Clip, ClipCategory, Resolution, AspectRatio, BackendType, ComfyUIConfig, ComfyUISampler, RemixRestoreMask, REMIX_RESTORE_OPTIONS, DEFAULT_REMIX_RESTORE } from '../types';
+import { PromptTemplate, Clip, ClipCategory, Resolution, AspectRatio, BackendType, ComfyUIConfig, ComfyUISampler, RemixRestoreMask, REMIX_RESTORE_OPTIONS, DEFAULT_REMIX_RESTORE, RESOLUTION_OPTIONS, ASPECT_RATIO_OPTIONS, COMFYUI_SAMPLER_OPTIONS } from '../types';
 import {
   DEFAULT_COMFYUI_CONFIG,
   DEFAULT_CLIPS,
@@ -377,8 +377,9 @@ export function removeClip(category: ClipCategory, clipId: string): Record<ClipC
 
 export interface AppExportData {
   version: 1;
-  apiKey: string;
-  templates: PromptTemplate[];
+  /** Only present when the user explicitly opts in at export time. */
+  apiKey?: string;
+  templates?: PromptTemplate[];
   resolution?: Resolution;
   aspectRatio?: AspectRatio;
   autoUpscale?: boolean;
@@ -397,10 +398,14 @@ export interface AppExportData {
   comfySeed?: number;
 }
 
-export function exportSettings(): AppExportData {
-  return {
+/**
+ * `includeApiKey` defaults to false: exported files get shared, screenshotted,
+ * and committed by accident far more often than they get encrypted, so the
+ * secret is opt-in.
+ */
+export function exportSettings(includeApiKey = false): AppExportData {
+  const data: AppExportData = {
     version: 1,
-    apiKey: getStoredApiKey(),
     templates: getTemplates(),
     resolution: getResolution(),
     aspectRatio: getAspectRatio(),
@@ -419,10 +424,124 @@ export function exportSettings(): AppExportData {
     comfySeedMode: getComfySeedMode(),
     comfySeed: getComfySeed(),
   };
+  if (includeApiKey) data.apiKey = getStoredApiKey();
+  return data;
 }
 
-export function importSettings(data: AppExportData): void {
-  if (data.version !== 1) throw new Error('Unsupported export version');
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function requireEnum<T extends string>(value: unknown, allowed: readonly T[], field: string): T {
+  if (!allowed.includes(value as T)) throw new Error(`Invalid ${field}: ${JSON.stringify(value)}`);
+  return value as T;
+}
+
+function requireFinite(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`Invalid ${field}: ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+/**
+ * Validates an untrusted export file before anything is written to storage.
+ * The file may come from anywhere, so every field is checked against the
+ * app's own enums and ranges instead of being trusted by shape -- a malformed
+ * or hostile file must not be able to corrupt settings or crash the app.
+ */
+export function validateImportData(raw: unknown): AppExportData {
+  if (!isRecord(raw)) throw new Error('Settings file is not a JSON object');
+  if (raw.version !== 1) throw new Error(`Unsupported export version: ${JSON.stringify(raw.version)}`);
+
+  const data: AppExportData = { version: 1 };
+
+  if (raw.apiKey !== undefined) {
+    if (typeof raw.apiKey !== 'string') throw new Error('Invalid apiKey');
+    data.apiKey = raw.apiKey;
+  }
+
+  if (raw.templates !== undefined) {
+    if (!Array.isArray(raw.templates)
+      || !raw.templates.every((t) => isRecord(t)
+        && typeof t.id === 'string' && typeof t.name === 'string' && typeof t.prompt === 'string')) {
+      throw new Error('Invalid templates');
+    }
+    data.templates = raw.templates as PromptTemplate[];
+  }
+
+  if (raw.resolution !== undefined) {
+    data.resolution = requireEnum(raw.resolution, RESOLUTION_OPTIONS.map((o) => o.value), 'resolution');
+  }
+  if (raw.aspectRatio !== undefined) {
+    data.aspectRatio = requireEnum(raw.aspectRatio, ASPECT_RATIO_OPTIONS.map((o) => o.value), 'aspectRatio');
+  }
+  if (raw.autoUpscale !== undefined) {
+    if (typeof raw.autoUpscale !== 'boolean') throw new Error('Invalid autoUpscale');
+    data.autoUpscale = raw.autoUpscale;
+  }
+  if (raw.clips !== undefined) {
+    if (!isRecord(raw.clips)) throw new Error('Invalid clips');
+    for (const [category, clips] of Object.entries(raw.clips)) {
+      if (!Array.isArray(clips) || !clips.every((c) => isRecord(c)
+        && typeof c.id === 'string' && typeof c.label === 'string' && typeof c.modifier === 'string')) {
+        throw new Error(`Invalid clips in category "${category}"`);
+      }
+    }
+    data.clips = raw.clips as Record<ClipCategory, Clip[]>;
+  }
+  if (raw.backend !== undefined) {
+    data.backend = requireEnum(raw.backend, ['gemini', 'comfyui'] as const, 'backend');
+  }
+  if (raw.comfyuiConfig !== undefined) {
+    if (!isRecord(raw.comfyuiConfig)) throw new Error('Invalid comfyuiConfig');
+    const c = raw.comfyuiConfig;
+    if (typeof c.host !== 'string' || typeof c.port !== 'number' || !Number.isFinite(c.port)) {
+      throw new Error('Invalid comfyuiConfig host/port');
+    }
+    const config: ComfyUIConfig = {
+      host: c.host,
+      port: c.port,
+      workflowJson: typeof c.workflowJson === 'string' ? c.workflowJson : null,
+      workflowFileName: typeof c.workflowFileName === 'string' ? c.workflowFileName : null,
+    };
+    if (typeof c.rtxUpscale === 'boolean') config.rtxUpscale = c.rtxUpscale;
+    if (typeof c.rtxUpscaleScale === 'number' && Number.isFinite(c.rtxUpscaleScale)) config.rtxUpscaleScale = c.rtxUpscaleScale;
+    data.comfyuiConfig = config;
+  }
+
+  if (raw.comfySteps !== undefined) data.comfySteps = requireFinite(raw.comfySteps, 'comfySteps');
+  if (raw.comfySampler !== undefined) {
+    data.comfySampler = requireEnum(raw.comfySampler, COMFYUI_SAMPLER_OPTIONS.map((o) => o.value), 'comfySampler');
+  }
+  if (raw.comfyLora !== undefined) {
+    if (typeof raw.comfyLora !== 'string') throw new Error('Invalid comfyLora');
+    data.comfyLora = raw.comfyLora;
+  }
+  if (raw.comfyLoraStrength !== undefined) data.comfyLoraStrength = requireFinite(raw.comfyLoraStrength, 'comfyLoraStrength');
+  if (raw.comfyCfg !== undefined) data.comfyCfg = requireFinite(raw.comfyCfg, 'comfyCfg');
+  if (raw.comfyDiffusionModel !== undefined) {
+    if (typeof raw.comfyDiffusionModel !== 'string') throw new Error('Invalid comfyDiffusionModel');
+    data.comfyDiffusionModel = raw.comfyDiffusionModel;
+  }
+  if (raw.comfyClipModel !== undefined) {
+    if (typeof raw.comfyClipModel !== 'string') throw new Error('Invalid comfyClipModel');
+    data.comfyClipModel = raw.comfyClipModel;
+  }
+  if (raw.comfyVae !== undefined) {
+    if (typeof raw.comfyVae !== 'string') throw new Error('Invalid comfyVae');
+    data.comfyVae = raw.comfyVae;
+  }
+  if (raw.comfySeedMode !== undefined) {
+    data.comfySeedMode = requireEnum(raw.comfySeedMode, ['random', 'fixed'] as const, 'comfySeedMode');
+  }
+  if (raw.comfySeed !== undefined) data.comfySeed = clampSeed(requireFinite(raw.comfySeed, 'comfySeed'));
+
+  return data;
+}
+
+export function importSettings(raw: unknown): void {
+  const data = validateImportData(raw);
   if (data.apiKey !== undefined) setApiKey(data.apiKey);
   if (data.templates) saveTemplates(data.templates);
   if (data.resolution) setResolution(data.resolution);
@@ -441,4 +560,24 @@ export function importSettings(data: AppExportData): void {
   if (data.comfyVae !== undefined) setComfyVae(data.comfyVae);
   if (data.comfySeedMode !== undefined) setComfySeedMode(data.comfySeedMode);
   if (data.comfySeed !== undefined) setComfySeed(data.comfySeed);
+}
+
+// ─── History Retention ───────────────────────────────────────────────────────
+
+const HISTORY_LIMIT_KEY = 'goldenHour_historyLimit';
+
+/**
+ * Maximum number of history records to keep. 0 (the default) means unlimited.
+ * Enforced by applyHistoryLimit in utils/storage.ts.
+ */
+export function getHistoryLimit(): number {
+  const stored = getItem(HISTORY_LIMIT_KEY);
+  if (stored === null) return 0;
+  const n = parseInt(stored, 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export function setHistoryLimit(value: number): void {
+  const n = Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+  localStorage.setItem(HISTORY_LIMIT_KEY, String(n));
 }

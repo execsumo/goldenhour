@@ -1,9 +1,11 @@
 import { useState, useEffect, useRef } from 'react';
 import { X, Eye, EyeOff, Trash2, Download, Upload, Wifi, WifiOff, Cloud, Monitor } from 'lucide-react';
-import { getStoredApiKey, hasPresetApiKey, setApiKey, exportSettings, importSettings, getComfyUIConfig, setComfyUIConfig } from '../utils/settings';
+import { getStoredApiKey, hasPresetApiKey, setApiKey, exportSettings, importSettings, getComfyUIConfig, setComfyUIConfig, getHistoryLimit, setHistoryLimit } from '../utils/settings';
+import { getStorageEstimate, applyHistoryLimit } from '../utils/storage';
 import { testConnection } from '../utils/comfyui';
 import { BackendType, ComfyUIConfig, RTX_SCALE_OPTIONS } from '../types';
 import { DEFAULT_COMFYUI_HOST, DEFAULT_COMFYUI_PORT } from '../config';
+import type { ToastAction } from './Toast';
 
 interface SettingsModalProps {
   open: boolean;
@@ -11,9 +13,16 @@ interface SettingsModalProps {
   onClearHistory: () => void;
   activeBackend: BackendType;
   onBackendChange: (b: BackendType) => void;
+  showToast: (message: string, type?: 'error' | 'success' | 'info', action?: ToastAction) => void;
 }
 
-export default function SettingsModal({ open, onClose, onClearHistory, activeBackend, onBackendChange }: SettingsModalProps) {
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
+export default function SettingsModal({ open, onClose, onClearHistory, activeBackend, onBackendChange, showToast }: SettingsModalProps) {
   const [key, setKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -31,10 +40,18 @@ export default function SettingsModal({ open, onClose, onClearHistory, activeBac
   const [rtxDetected, setRtxDetected] = useState<boolean | null>(null);
   const [workflowFileName, setWorkflowFileName] = useState<string | null>(null);
 
+  // Data & privacy state
+  const [includeKeyInExport, setIncludeKeyInExport] = useState(false);
+  const [storageInfo, setStorageInfo] = useState<{ usage: number; quota: number } | null>(null);
+  const [historyLimit, setHistoryLimitState] = useState(0);
+
   useEffect(() => {
     if (open) {
       setKey(getStoredApiKey());
       setConfirmClear(false);
+      setIncludeKeyInExport(false);
+      setHistoryLimitState(getHistoryLimit());
+      getStorageEstimate().then(setStorageInfo).catch(() => setStorageInfo(null));
       const cfg = getComfyUIConfig();
       setComfyHost(cfg.host);
       setComfyPort(cfg.port.toString());
@@ -118,7 +135,7 @@ export default function SettingsModal({ open, onClose, onClearHistory, activeBac
   };
 
   const handleExport = () => {
-    const data = exportSettings();
+    const data = exportSettings(includeKeyInExport);
     const json = JSON.stringify(data, null, 2);
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -127,6 +144,9 @@ export default function SettingsModal({ open, onClose, onClearHistory, activeBac
     a.download = `golden-hour-settings-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
+    if (includeKeyInExport) {
+      showToast('Export includes your API key — store the file securely.', 'info');
+    }
   };
 
   const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -139,11 +159,28 @@ export default function SettingsModal({ open, onClose, onClearHistory, activeBac
         importSettings(data);
         setKey(getStoredApiKey());
         window.location.reload();
-      } catch {
-        alert('Invalid settings file');
+      } catch (err) {
+        // Surface the validator's message: "Invalid settings file" alone gives
+        // the user nothing to act on.
+        alert(err instanceof Error ? `Import failed: ${err.message}` : 'Invalid settings file');
       }
     };
     reader.readAsText(file);
+  };
+
+  const handleHistoryLimitChange = async (raw: string) => {
+    const n = raw.trim() === '' ? 0 : parseInt(raw, 10);
+    const limit = Number.isFinite(n) && n > 0 ? n : 0;
+    setHistoryLimitState(limit);
+    setHistoryLimit(limit);
+    try {
+      const removed = await applyHistoryLimit(limit);
+      if (removed > 0) {
+        showToast(`History limit applied — removed ${removed} oldest record${removed === 1 ? '' : 's'}`, 'info');
+      }
+    } catch (err) {
+      showToast(`Could not apply history limit: ${err instanceof Error ? err.message : err}`, 'error');
+    }
   };
 
   const handleClearHistory = () => {
@@ -381,6 +418,20 @@ export default function SettingsModal({ open, onClose, onClearHistory, activeBac
         <div style={{ borderTop: '1px solid rgba(255,255,255,0.04)' }} className="pt-5 space-y-3">
 
           {/* Import/Export */}
+          <label className="flex items-start gap-2 text-[11px] px-1 cursor-pointer" style={{ color: 'var(--text-secondary)' }}>
+            <input
+              type="checkbox"
+              checked={includeKeyInExport}
+              onChange={(e) => setIncludeKeyInExport(e.target.checked)}
+              className="mt-0.5"
+            />
+            <span>
+              Include API key in export
+              <span className="block text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                Off by default — exported files are easy to share or leak by accident.
+              </span>
+            </span>
+          </label>
           <div className="flex gap-2">
             <button onClick={handleExport} className="btn-secondary flex-1 flex items-center justify-center gap-2 py-2.5 text-[12px]">
               <Download size={13} />
@@ -391,6 +442,36 @@ export default function SettingsModal({ open, onClose, onClearHistory, activeBac
               Import
             </button>
             <input ref={fileInputRef} type="file" accept=".json" onChange={handleImport} className="hidden" />
+          </div>
+
+          {/* Storage usage */}
+          {storageInfo && (
+            <div className="text-[11px] px-1" style={{ color: 'var(--text-muted)' }}>
+              Browser storage: {formatBytes(storageInfo.usage)}
+              {storageInfo.quota > 0 ? ` of ~${formatBytes(storageInfo.quota)} available` : ''}
+            </div>
+          )}
+
+          {/* History retention */}
+          <div className="flex items-center justify-between gap-2 px-1">
+            <label htmlFor="history-limit" className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+              Keep at most
+            </label>
+            <div className="flex items-center gap-1.5">
+              <input
+                id="history-limit"
+                type="number"
+                min={0}
+                step={1}
+                value={historyLimit === 0 ? '' : historyLimit}
+                placeholder="∞"
+                onChange={(e) => setHistoryLimitState(e.target.value === '' ? 0 : parseInt(e.target.value, 10) || 0)}
+                onBlur={(e) => handleHistoryLimitChange(e.target.value)}
+                className="w-16 rounded-lg px-2 py-1 text-[12px] text-center"
+                style={{ background: 'var(--icon-btn-hover)', border: '1px solid var(--border-subtle)', color: 'var(--text-heading)' }}
+              />
+              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>records (0 = unlimited)</span>
+            </div>
           </div>
 
           {/* Clear History */}

@@ -457,3 +457,36 @@ export async function sweepOrphanBlobs(): Promise<number> {
 
   return removed;
 }
+
+/**
+ * Best-effort browser storage estimate for the Settings panel. Returns null
+ * when the API is unavailable (e.g. non-secure contexts), so callers must
+ * treat the result as optional.
+ */
+export async function getStorageEstimate(): Promise<{ usage: number; quota: number } | null> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.storage?.estimate) return null;
+    const { usage = 0, quota = 0 } = await navigator.storage.estimate();
+    return { usage, quota };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Retention policy: keep at most `limit` newest records, deleting the oldest
+ * overflow. `limit <= 0` means unlimited (the default). Returns how many
+ * records were removed so the caller can report it.
+ */
+export async function applyHistoryLimit(limit: number): Promise<number> {
+  await ready();
+  if (!Number.isFinite(limit) || limit <= 0) return 0;
+  const index = await getIndex();
+  if (index.length <= limit) return 0;
+
+  const overflow = index.slice(limit); // index is newest-first
+  for (const id of overflow) {
+    await deleteGeneration(id);
+  }
+  return overflow.length;
+}
