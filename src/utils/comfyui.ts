@@ -957,6 +957,66 @@ export async function comfyuiGetVaes(config: ComfyUIConfig): Promise<string[]> {
   }
 }
 
+// ─── RTX Upscale Temp-File Hygiene ──────────────────────────────────────────
+//
+// ComfyUI's core REST API has no endpoint for deleting files from `input/`
+// (the userdata API manages a different directory), so an uploaded RTX
+// upscale input cannot be removed after use. Instead of leaking one
+// uniquely-named PNG per upscale, we reuse a single stable per-tab filename:
+// comfyuiUploadImage already sends `overwrite: 'true'`, so every later upload
+// replaces the same server-side file in place, bounding accumulation to one
+// file per browser tab.
+//
+// The id is per-tab (sessionStorage, stable across reloads) so two Golden
+// Hour tabs pointed at the same server never clobber each other's in-flight
+// upload. Within a tab, `serializeRtxUpscale` guarantees only one upscale is
+// in flight at a time, so the fixed name cannot race.
+
+const RTX_UPLOAD_ID_KEY = 'goldenhour_rtx_upload_id';
+
+function newUploadId(): string {
+  return Math.random().toString(36).slice(2, 10);
+}
+
+/**
+ * The server-side filename for RTX upscale inputs. Exported for tests.
+ */
+export function getRtxUploadFilename(): string {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      let id = sessionStorage.getItem(RTX_UPLOAD_ID_KEY);
+      if (!id) {
+        id = newUploadId();
+        sessionStorage.setItem(RTX_UPLOAD_ID_KEY, id);
+      }
+      return `rtx_upscale_${id}.png`;
+    }
+  } catch {
+    // sessionStorage can throw in sandboxed contexts. A per-call id degrades
+    // to the old one-file-per-upscale behaviour but never breaks the upscale.
+  }
+  return `rtx_upscale_${newUploadId()}.png`;
+}
+
+// RTX upscales are serialized within a tab. The fixed upload filename above
+// is only safe while a single upscale is in flight: the generation queue and
+// its auto-upscale loop are already sequential, but the manual upscale
+// buttons can overlap a running queue item. Serialization also avoids the GPU
+// contention that provokes the NvVFX_Load -12 VRAM errors the retry logic
+// exists to paper over.
+let rtxUpscaleChain: Promise<unknown> = Promise.resolve();
+
+/**
+ * Chain `fn` behind any in-flight RTX upscale. Exported for tests.
+ */
+export function serializeRtxUpscale<T>(fn: () => Promise<T>): Promise<T> {
+  const run = rtxUpscaleChain.then(fn);
+  // The chain slot must never hold a rejection: a failed upscale must not
+  // poison later ones, and an unobserved rejection would be noisy.
+  rtxUpscaleChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 /**
  * Upscale an image using NVIDIA RTX Video Super Resolution (VSR) via ComfyUI with SaveImageWebsocket streaming.
  */
@@ -964,6 +1024,14 @@ export async function comfyuiUpscaleImageRTX(
   config: ComfyUIConfig,
   image: Blob,
   scale: number = 2
+): Promise<Blob> {
+  return serializeRtxUpscale(() => comfyuiUpscaleImageRTXOnce(config, image, scale));
+}
+
+async function comfyuiUpscaleImageRTXOnce(
+  config: ComfyUIConfig,
+  image: Blob,
+  scale: number
 ): Promise<Blob> {
   const clampedScale = Math.min(4, Math.max(1, Number.isFinite(scale) ? scale : 2));
 
@@ -974,7 +1042,10 @@ export async function comfyuiUpscaleImageRTX(
         await new Promise((r) => setTimeout(r, 1000));
       }
 
-      const uploadFilename = `rtx_upscale_${Date.now()}.png`;
+      // Stable per-tab name: with `overwrite: 'true'` the retry (and every
+      // later upscale) replaces this file in place instead of leaving a new
+      // PNG on the ComfyUI server each time.
+      const uploadFilename = getRtxUploadFilename();
       const comfyFilename = await comfyuiUploadImage(config, image, uploadFilename);
 
       const rtxWorkflow: Record<string, any> = {

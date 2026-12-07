@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { classifyBinaryFrame, prepareWorkflowWithDetails } from './comfyui';
+import { classifyBinaryFrame, prepareWorkflowWithDetails, getRtxUploadFilename, serializeRtxUpscale } from './comfyui';
 import { GenerationSettings } from '../types';
 
 // ─── classifyBinaryFrame ─────────────────────────────────────────────────────
@@ -65,6 +65,37 @@ describe('classifyBinaryFrame', () => {
     expect(classifyBinaryFrame(f, 'SaveImageWebsocket').kind).toBe('output');
     expect(classifyBinaryFrame(f, 'KSampler').kind).toBe('preview');
     expect(classifyBinaryFrame(f, null).kind).toBe('preview');
+  });
+});
+
+// ─── RTX upscale temp-file hygiene ─────────────────────────────────────────
+
+describe('getRtxUploadFilename', () => {
+  it('returns a safe rtx_upscale_*.png name', () => {
+    // Node test env has no sessionStorage, so this exercises the fallback
+    // branch; the shape of the name is what matters here.
+    expect(getRtxUploadFilename()).toMatch(/^rtx_upscale_[a-z0-9]+\.png$/);
+  });
+});
+
+describe('serializeRtxUpscale', () => {
+  it('runs concurrent calls one at a time, in submission order', async () => {
+    const order: string[] = [];
+    const task = (id: string, ms: number) => () =>
+      new Promise<void>((resolve) => {
+        order.push(`start:${id}`);
+        setTimeout(() => {
+          order.push(`end:${id}`);
+          resolve();
+        }, ms);
+      });
+    await Promise.all([serializeRtxUpscale(task('a', 20)), serializeRtxUpscale(task('b', 1))]);
+    expect(order).toEqual(['start:a', 'end:a', 'start:b', 'end:b']);
+  });
+
+  it('keeps the chain alive after a failed call', async () => {
+    await expect(serializeRtxUpscale(() => Promise.reject(new Error('boom')))).rejects.toThrow('boom');
+    await expect(serializeRtxUpscale(() => Promise.resolve('ok'))).resolves.toBe('ok');
   });
 });
 
