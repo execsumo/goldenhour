@@ -11,6 +11,8 @@ interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
   onClearHistory: () => void;
+  /** Called after a retention change prunes records so the parent can reload its history list. */
+  onHistoryPruned?: () => void;
   activeBackend: BackendType;
   onBackendChange: (b: BackendType) => void;
   showToast: (message: string, type?: 'error' | 'success' | 'info', action?: ToastAction) => void;
@@ -22,7 +24,7 @@ function formatBytes(bytes: number): string {
   return `${Math.round(bytes / 1024)} KB`;
 }
 
-export default function SettingsModal({ open, onClose, onClearHistory, activeBackend, onBackendChange, showToast }: SettingsModalProps) {
+export default function SettingsModal({ open, onClose, onClearHistory, onHistoryPruned, activeBackend, onBackendChange, showToast }: SettingsModalProps) {
   const [key, setKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -177,6 +179,9 @@ export default function SettingsModal({ open, onClose, onClearHistory, activeBac
       const removed = await applyHistoryLimit(limit);
       if (removed > 0) {
         showToast(`History limit applied — removed ${removed} oldest record${removed === 1 ? '' : 's'}`, 'info');
+        // Without this the parent's history state (and the open drawer) keeps
+        // showing the pruned rows until something else reloads (peer review #5).
+        onHistoryPruned?.();
       }
     } catch (err) {
       showToast(`Could not apply history limit: ${err instanceof Error ? err.message : err}`, 'error');

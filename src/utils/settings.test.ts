@@ -83,4 +83,43 @@ describe('validateImportData', () => {
     const data = validateImportData({ version: 1, resolution: '1k' });
     expect(data.apiKey).toBeUndefined();
   });
+
+  it('rejects out-of-range numeric settings instead of passing them to ComfyUI', () => {
+    // steps must be a positive integer within a sane cap
+    expect(() => validateImportData({ version: 1, comfySteps: -5 })).toThrow();
+    expect(() => validateImportData({ version: 1, comfySteps: 0 })).toThrow();
+    expect(() => validateImportData({ version: 1, comfySteps: 151 })).toThrow();
+    expect(() => validateImportData({ version: 1, comfySteps: 2.5 })).toThrow();
+    expect(() => validateImportData({ version: 1, comfySteps: 1e15 })).toThrow();
+    // cfg and LoRA strength are bounded
+    expect(() => validateImportData({ version: 1, comfyCfg: -1 })).toThrow();
+    expect(() => validateImportData({ version: 1, comfyCfg: 51 })).toThrow();
+    expect(() => validateImportData({ version: 1, comfyLoraStrength: -0.5 })).toThrow();
+    expect(() => validateImportData({ version: 1, comfyLoraStrength: 2.5 })).toThrow();
+  });
+
+  it('accepts numeric settings at the range boundaries', () => {
+    expect(validateImportData({ version: 1, comfySteps: 1 }).comfySteps).toBe(1);
+    expect(validateImportData({ version: 1, comfySteps: 150 }).comfySteps).toBe(150);
+    expect(validateImportData({ version: 1, comfyCfg: 0 }).comfyCfg).toBe(0);
+    expect(validateImportData({ version: 1, comfyCfg: 50 }).comfyCfg).toBe(50);
+    expect(validateImportData({ version: 1, comfyLoraStrength: 0 }).comfyLoraStrength).toBe(0);
+    expect(validateImportData({ version: 1, comfyLoraStrength: 2 }).comfyLoraStrength).toBe(2);
+  });
+
+  it('rejects invalid ComfyUI ports and upscale scales', () => {
+    expect(() => validateImportData({ version: 1, comfyuiConfig: { host: 'h', port: 0 } })).toThrow();
+    expect(() => validateImportData({ version: 1, comfyuiConfig: { host: 'h', port: 65536 } })).toThrow();
+    expect(() => validateImportData({ version: 1, comfyuiConfig: { host: 'h', port: 1.5 } })).toThrow();
+    expect(validateImportData({ version: 1, comfyuiConfig: { host: 'h', port: 1 } }).comfyuiConfig?.port).toBe(1);
+    expect(validateImportData({ version: 1, comfyuiConfig: { host: 'h', port: 65535 } }).comfyuiConfig?.port).toBe(65535);
+    expect(() => validateImportData({ version: 1, comfyuiConfig: { host: 'h', port: 80, rtxUpscaleScale: 0 } })).toThrow();
+    expect(() => validateImportData({ version: 1, comfyuiConfig: { host: 'h', port: 80, rtxUpscaleScale: 9 } })).toThrow();
+  });
+
+  it('rejects unknown clip category keys', () => {
+    expect(() => validateImportData({ version: 1, clips: { bogus: [] } })).toThrow(/Unknown clip category/);
+    // a known category with an empty array is fine
+    expect(validateImportData({ version: 1, clips: { scene: [] } }).clips).toEqual({ scene: [] });
+  });
 });

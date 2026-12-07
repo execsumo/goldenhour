@@ -71,6 +71,8 @@ export function useGenerationQueue({ runItem, showToast }: UseGenerationQueueOpt
   const queueRef = useRef<QueueItem[]>([]);
   const isProcessingQueueRef = useRef(false);
   const runningAbortControllerRef = useRef<AbortController | null>(null);
+  // Serializes persistQueue runs so overlapping snapshots can't interleave.
+  const persistChainRef = useRef<Promise<void>>(Promise.resolve());
   const [isGenerating, setIsGenerating] = useState(false);
   const [queueItems, setQueueItems] = useState<QueueItem[]>([]);
   const [queueCount, setQueueCount] = useState(0);
@@ -80,41 +82,50 @@ export function useGenerationQueue({ runItem, showToast }: UseGenerationQueueOpt
     setQueueCount(queueRef.current.filter((i) => i.status === 'pending').length);
   }, []);
 
-  const persistQueue = useCallback(async () => {
-    try {
-      const live = new Set<string>();
-      const snapshot: PersistedQueueItem[] = [];
-      for (const item of queueRef.current) {
-        if (item.status === 'cancelled') continue;
-        live.add(item.id);
-        const { referenceImage, ...settings } = item.settings;
-        if (referenceImage) {
-          await queueStore.setItem(refKey(item.id), referenceImage);
+  // Serialize persistence: overlapping runs would interleave snapshot writes
+  // and let a stale live-set drive qref cleanup (peer review #2) -- e.g. a
+  // stale run could re-write a snapshot for a just-deleted item after the
+  // cleanup run already removed its reference blob. Each run is chained onto
+  // the previous one and reads the queue when it actually executes, so the
+  // final write always reflects the latest mutation.
+  const persistQueue = useCallback(() => {
+    persistChainRef.current = persistChainRef.current
+      .then(async () => {
+        const live = new Set<string>();
+        const snapshot: PersistedQueueItem[] = [];
+        for (const item of queueRef.current) {
+          if (item.status === 'cancelled') continue;
+          live.add(item.id);
+          const { referenceImage, ...settings } = item.settings;
+          if (referenceImage) {
+            await queueStore.setItem(refKey(item.id), referenceImage);
+          }
+          snapshot.push({
+            id: item.id,
+            batchId: item.batchId,
+            settings,
+            // A reload cannot resume a half-finished request; demote it so the
+            // restore path regenerates it.
+            status: item.status === 'running' ? 'pending' : item.status,
+            progress: item.progress,
+            error: item.error,
+            thumbnailDataUrl: item.thumbnailDataUrl,
+            hasReference: !!referenceImage,
+          });
         }
-        snapshot.push({
-          id: item.id,
-          batchId: item.batchId,
-          settings,
-          // A reload cannot resume a half-finished request; demote it so the
-          // restore path regenerates it.
-          status: item.status === 'running' ? 'pending' : item.status,
-          progress: item.progress,
-          error: item.error,
-          thumbnailDataUrl: item.thumbnailDataUrl,
-          hasReference: !!referenceImage,
-        });
-      }
-      await queueStore.setItem(SNAPSHOT_KEY, snapshot);
-      // Drop reference blobs no live item claims anymore.
-      const keys = await queueStore.keys();
-      for (const key of keys) {
-        if (key.startsWith('qref:') && !live.has(key.slice('qref:'.length))) {
-          await queueStore.removeItem(key);
+        await queueStore.setItem(SNAPSHOT_KEY, snapshot);
+        // Drop reference blobs no live item claims anymore.
+        const keys = await queueStore.keys();
+        for (const key of keys) {
+          if (key.startsWith('qref:') && !live.has(key.slice('qref:'.length))) {
+            await queueStore.removeItem(key);
+          }
         }
-      }
-    } catch (err) {
-      console.warn('Failed to persist queue:', err);
-    }
+      })
+      .catch((err) => {
+        console.warn('Failed to persist queue:', err);
+      });
+    return persistChainRef.current;
   }, []);
 
   const processQueue = useCallback(async () => {
@@ -246,8 +257,17 @@ export function useGenerationQueue({ runItem, showToast }: UseGenerationQueueOpt
             thumbnailDataUrl: p.thumbnailDataUrl,
           });
         }
-        queueRef.current = items;
+        // Merge instead of replace: an enqueue during the async restore window
+        // would otherwise be silently dropped (peer review #1). Restored items
+        // come first; anything enqueued meanwhile is appended, deduped by id.
+        const restoredIds = new Set(items.map((i) => i.id));
+        queueRef.current = [
+          ...items,
+          ...queueRef.current.filter((i) => !restoredIds.has(i.id)),
+        ];
         syncQueue();
+        // Snapshot the merged state so a reload sees restored + new items.
+        void persistQueue();
 
         const pending = items.filter((i) => i.status === 'pending');
         if (pending.length > 0) {
@@ -264,7 +284,7 @@ export function useGenerationQueue({ runItem, showToast }: UseGenerationQueueOpt
     return () => {
       cancelled = true;
     };
-  }, [processQueue, syncQueue]);
+  }, [processQueue, syncQueue, persistQueue]);
 
   // beforeunload protection
   useEffect(() => {

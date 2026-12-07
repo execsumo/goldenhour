@@ -1,4 +1,4 @@
-import { PromptTemplate, Clip, ClipCategory, Resolution, AspectRatio, BackendType, ComfyUIConfig, ComfyUISampler, RemixRestoreMask, REMIX_RESTORE_OPTIONS, DEFAULT_REMIX_RESTORE, RESOLUTION_OPTIONS, ASPECT_RATIO_OPTIONS, COMFYUI_SAMPLER_OPTIONS } from '../types';
+import { PromptTemplate, Clip, ClipCategory, Resolution, AspectRatio, BackendType, ComfyUIConfig, ComfyUISampler, RemixRestoreMask, REMIX_RESTORE_OPTIONS, DEFAULT_REMIX_RESTORE, RESOLUTION_OPTIONS, ASPECT_RATIO_OPTIONS, COMFYUI_SAMPLER_OPTIONS, CLIP_CATEGORIES } from '../types';
 import {
   DEFAULT_COMFYUI_CONFIG,
   DEFAULT_CLIPS,
@@ -444,6 +444,23 @@ function requireFinite(value: unknown, field: string): number {
   return value;
 }
 
+// Bounds are deliberately generous -- they reject nonsense (negative steps,
+// 1e15 CFG, port 0) rather than police power users, so a hand-edited file from
+// a newer app version still imports.
+function requireRange(value: unknown, min: number, max: number, field: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+    throw new Error(`Invalid ${field}: ${JSON.stringify(value)} (expected ${min}–${max})`);
+  }
+  return value;
+}
+
+function requireIntRange(value: unknown, min: number, max: number, field: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`Invalid ${field}: ${JSON.stringify(value)} (expected integer ${min}–${max})`);
+  }
+  return value;
+}
+
 /**
  * Validates an untrusted export file before anything is written to storage.
  * The file may come from anywhere, so every field is checked against the
@@ -482,7 +499,13 @@ export function validateImportData(raw: unknown): AppExportData {
   }
   if (raw.clips !== undefined) {
     if (!isRecord(raw.clips)) throw new Error('Invalid clips');
+    const validCategories = new Set(CLIP_CATEGORIES.map((c) => c.key));
     for (const [category, clips] of Object.entries(raw.clips)) {
+      // getClips backfills missing categories but never removes unknown keys,
+      // so an unrecognized category would persist forever -- reject it here.
+      if (!validCategories.has(category as ClipCategory)) {
+        throw new Error(`Unknown clip category "${category}"`);
+      }
       if (!Array.isArray(clips) || !clips.every((c) => isRecord(c)
         && typeof c.id === 'string' && typeof c.label === 'string' && typeof c.modifier === 'string')) {
         throw new Error(`Invalid clips in category "${category}"`);
@@ -496,21 +519,21 @@ export function validateImportData(raw: unknown): AppExportData {
   if (raw.comfyuiConfig !== undefined) {
     if (!isRecord(raw.comfyuiConfig)) throw new Error('Invalid comfyuiConfig');
     const c = raw.comfyuiConfig;
-    if (typeof c.host !== 'string' || typeof c.port !== 'number' || !Number.isFinite(c.port)) {
-      throw new Error('Invalid comfyuiConfig host/port');
-    }
+    if (typeof c.host !== 'string') throw new Error('Invalid comfyuiConfig host');
     const config: ComfyUIConfig = {
       host: c.host,
-      port: c.port,
+      port: requireIntRange(c.port, 1, 65535, 'comfyuiConfig.port'),
       workflowJson: typeof c.workflowJson === 'string' ? c.workflowJson : null,
       workflowFileName: typeof c.workflowFileName === 'string' ? c.workflowFileName : null,
     };
     if (typeof c.rtxUpscale === 'boolean') config.rtxUpscale = c.rtxUpscale;
-    if (typeof c.rtxUpscaleScale === 'number' && Number.isFinite(c.rtxUpscaleScale)) config.rtxUpscaleScale = c.rtxUpscaleScale;
+    if (c.rtxUpscaleScale !== undefined) {
+      config.rtxUpscaleScale = requireRange(c.rtxUpscaleScale, 1, 8, 'comfyuiConfig.rtxUpscaleScale');
+    }
     data.comfyuiConfig = config;
   }
 
-  if (raw.comfySteps !== undefined) data.comfySteps = requireFinite(raw.comfySteps, 'comfySteps');
+  if (raw.comfySteps !== undefined) data.comfySteps = requireIntRange(raw.comfySteps, 1, 150, 'comfySteps');
   if (raw.comfySampler !== undefined) {
     data.comfySampler = requireEnum(raw.comfySampler, COMFYUI_SAMPLER_OPTIONS.map((o) => o.value), 'comfySampler');
   }
@@ -518,8 +541,8 @@ export function validateImportData(raw: unknown): AppExportData {
     if (typeof raw.comfyLora !== 'string') throw new Error('Invalid comfyLora');
     data.comfyLora = raw.comfyLora;
   }
-  if (raw.comfyLoraStrength !== undefined) data.comfyLoraStrength = requireFinite(raw.comfyLoraStrength, 'comfyLoraStrength');
-  if (raw.comfyCfg !== undefined) data.comfyCfg = requireFinite(raw.comfyCfg, 'comfyCfg');
+  if (raw.comfyLoraStrength !== undefined) data.comfyLoraStrength = requireRange(raw.comfyLoraStrength, 0, 2, 'comfyLoraStrength');
+  if (raw.comfyCfg !== undefined) data.comfyCfg = requireRange(raw.comfyCfg, 0, 50, 'comfyCfg');
   if (raw.comfyDiffusionModel !== undefined) {
     if (typeof raw.comfyDiffusionModel !== 'string') throw new Error('Invalid comfyDiffusionModel');
     data.comfyDiffusionModel = raw.comfyDiffusionModel;

@@ -1271,6 +1271,7 @@ function App() {
           if (activeBackend === 'comfyui') fetchComfyAssets();
         }}
         onClearHistory={handleClearHistory}
+        onHistoryPruned={loadHistory}
         activeBackend={activeBackend}
         onBackendChange={handleBackendChange}
         showToast={showToast}
