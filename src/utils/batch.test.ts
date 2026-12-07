@@ -69,7 +69,9 @@ describe('retryDelayMs', () => {
 });
 
 describe('MAX_BATCH_PROMPTS', () => {
-  it('is a positive limit used by the batch UI', () => {
-    expect(MAX_BATCH_PROMPTS).toBeGreaterThan(0);
+  it('is the batch cap App and the batch UI enforce', () => {
+    // App.tsx rejects oversize batches and PromptWorkspace disables Generate
+    // past this count; pin the value so an accidental edit is caught.
+    expect(MAX_BATCH_PROMPTS).toBe(100);
   });
 });

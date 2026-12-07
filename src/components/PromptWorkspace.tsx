@@ -49,10 +49,8 @@ interface PromptWorkspaceProps {
   onAspectRatioChange: (v: AspectRatio) => void;
   refImage: Blob | null;
   onRefImageChange: (v: Blob | null) => void;
-  refCropArea: CropState | null;
   onRefCropChange: (v: CropState | null) => void;
   isGenerating: boolean;
-  queueCount: number;
   hasGenerated: boolean;
   onGenerate: () => void;
   onRerun: () => void;

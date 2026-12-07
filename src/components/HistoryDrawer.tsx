@@ -13,10 +13,8 @@ interface HistoryDrawerProps {
   /** Thumbnails + metadata only. Full-size images are fetched per record. */
   history: HistoryEntry[];
   upscaleScale: number;
-  onClose: () => void;
   onReusePrompt: (entry: HistoryEntry) => void;
   onDelete: (id: string) => void;
-  onClearAll: () => void;
   onUpscaleRecord: (recordId: string) => Promise<void>;
   showToast: (message: string, type?: 'error' | 'success' | 'info', action?: ToastAction) => void;
   /** React 19 passes this as a regular prop; see HistoryDrawerHandle. */

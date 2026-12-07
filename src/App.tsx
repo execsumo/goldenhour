@@ -527,7 +527,6 @@ function App() {
 
   const {
     queueItems,
-    queueCount,
     isGenerating,
     enqueue,
     removeQueueItem,
@@ -1109,13 +1108,8 @@ function App() {
           open={drawerOpen}
           history={history}
           upscaleScale={upscaleScale}
-          onClose={() => {
-            localStorage.setItem('goldenHour_historyOpen', 'false');
-            setDrawerOpen(false);
-          }}
           onReusePrompt={handleReusePrompt}
           onDelete={handleDeleteHistory}
-          onClearAll={handleClearHistory}
           onUpscaleRecord={handleUpscaleRecord}
           showToast={showToast}
         />
@@ -1133,10 +1127,8 @@ function App() {
               onAspectRatioChange={setAspectRatio}
               refImage={refImage}
               onRefImageChange={setRefImage}
-              refCropArea={refCropArea}
               onRefCropChange={setRefCropArea}
               isGenerating={isGenerating}
-              queueCount={queueCount}
               hasGenerated={hasGenerated.current}
               onGenerate={() => handleGenerate()}
               onRerun={handleRerun}
