@@ -303,6 +303,11 @@ export function useGenerationQueue({ runItem, showToast }: UseGenerationQueueOpt
     // The remix path re-enqueues a stored settings object that may already carry
     // a batchId; only an explicit argument may replace it, never an absent one.
     const effectiveBatchId = batchId ?? baseSettings.batchId;
+    // A new batch starts from a clean slate: drop finished items from earlier
+    // batches so their thumbnails (~20-30 KB each) don't accumulate for the life
+    // of the session (peer review #6). Pending/running/failed items stay -- failed
+    // ones remain visible for retry, and finished results live on in History.
+    queueRef.current = queueRef.current.filter((i) => i.status !== 'done' && i.status !== 'cancelled');
     prompts.forEach((p) => {
       queueRef.current.push({
         id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,

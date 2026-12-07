@@ -232,7 +232,19 @@ export async function geminiGenerateImage(
           throw new Error(errMsg);
         }
 
-        const data: GeminiImageResponse = await response.json();
+        let data: GeminiImageResponse;
+        try {
+          data = await response.json();
+        } catch (err) {
+          // A 200 with a truncated/malformed body is as transient as a network
+          // blip -- retry it rather than surfacing a parse error (review #7).
+          if (attempt < 3) {
+            await abortableDelay(retryDelayMs(attempt, null), signal);
+            attempt++;
+            continue;
+          }
+          throw err;
+        }
 
         if (data.error) {
           throw new Error(data.error.message);
@@ -361,7 +373,18 @@ Rules:
         throw new Error(errorData?.error?.message || 'Failed to enhance prompt');
       }
 
-      const data = await response.json();
+      let data;
+      try {
+        data = await response.json();
+      } catch (err) {
+        // Same as the image path: a malformed body is a transient failure.
+        if (attempt < 3) {
+          await abortableDelay(retryDelayMs(attempt, null), signal);
+          attempt++;
+          continue;
+        }
+        throw err;
+      }
       if (data.error) {
         throw new Error(data.error.message);
       }
