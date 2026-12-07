@@ -2,6 +2,14 @@ import { GenerationSettings, Resolution } from '../types';
 import { IMAGE_MODEL, TEXT_MODEL, API_BASE_URL } from '../config';
 import { base64ToBlob, blobToBase64 } from './blob';
 import { retryDelayMs } from './batch';
+import { createConcurrencyLimiter } from './concurrency';
+
+// Gemini rate-limits per API key, so every outgoing request -- image fan-out
+// and prompt enhancement alike -- goes through one shared cap. The UI currently
+// offers at most 4 images per generation, but the cap also guards remix paths
+// and any future option that raises numberOfImages.
+const GEMINI_MAX_CONCURRENT_REQUESTS = 4;
+const acquireGeminiSlot = createConcurrencyLimiter(GEMINI_MAX_CONCURRENT_REQUESTS);
 
 // ─── Image Generation ────────────────────────────────────────────────────────
 
@@ -52,14 +60,20 @@ function getNoImageError(data: GeminiImageResponse): Error {
 }
 
 const GEMINI_REQUEST_TIMEOUT_MS = 180_000;
+// Text requests (prompt enhancement) carry far less data than image requests;
+// if one hasn't answered in a minute it is hung, not slow.
+const GEMINI_TEXT_REQUEST_TIMEOUT_MS = 60_000;
 
-function createGeminiRequestSignal(userSignal?: AbortSignal): {
+function createGeminiRequestSignal(
+  userSignal?: AbortSignal,
+  timeoutMs: number = GEMINI_REQUEST_TIMEOUT_MS
+): {
   signal?: AbortSignal;
   isTimeout: () => boolean;
   cleanup: () => void;
 } {
   if (typeof AbortSignal.timeout === 'function') {
-    const timeoutSignal = AbortSignal.timeout(GEMINI_REQUEST_TIMEOUT_MS);
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
     if (!userSignal) {
       return {
         signal: timeoutSignal,
@@ -80,7 +94,7 @@ function createGeminiRequestSignal(userSignal?: AbortSignal): {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => {
     controller.abort(new DOMException('Gemini request timed out', 'TimeoutError'));
-  }, GEMINI_REQUEST_TIMEOUT_MS);
+  }, timeoutMs);
   const onUserAbort = () => controller.abort(userSignal?.reason || new DOMException('Generation cancelled', 'AbortError'));
   if (userSignal?.aborted) onUserAbort();
   else userSignal?.addEventListener('abort', onUserAbort, { once: true });
@@ -181,6 +195,9 @@ export async function geminiGenerateImage(
     try {
       while (true) {
         let response: Response;
+        // One slot per HTTP attempt, not per task: a retry's backoff sleep
+        // must not occupy a slot that another waiting request could use.
+        const releaseSlot = await acquireGeminiSlot();
         try {
           response = await fetch(url, {
             method: 'POST',
@@ -189,6 +206,7 @@ export async function geminiGenerateImage(
             signal,
           });
         } catch (err) {
+          releaseSlot();
           if (signal?.aborted) {
             if (requestControl.isTimeout()) throw new Error('Gemini request timed out after 180 seconds', { cause: err });
             throw abortError(signal);
@@ -200,6 +218,7 @@ export async function geminiGenerateImage(
           }
           throw err;
         }
+        releaseSlot();
 
         if (!response.ok) {
           if (attempt < 3 && (response.status === 429 || response.status === 503)) {
@@ -282,36 +301,79 @@ Rules:
 - Make it descriptive and cinematic
 - Do not add quotation marks around the output`;
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-    body: JSON.stringify({
-      system_instruction: {
-        parts: [{ text: systemInstruction }],
+  const requestBody = JSON.stringify({
+    system_instruction: {
+      parts: [{ text: systemInstruction }],
+    },
+    contents: [
+      {
+        parts: [{ text: prompt }],
       },
-      contents: [
-        {
-          parts: [{ text: prompt }],
-        },
-      ],
-      generationConfig: {
-        temperature: 0.9,
-        maxOutputTokens: 512,
-      },
-    }),
+    ],
+    generationConfig: {
+      temperature: 0.9,
+      maxOutputTokens: 512,
+    },
   });
 
-  if (!response.ok) {
-    const errorData = await response.json().catch(() => null);
-    throw new Error(errorData?.error?.message || 'Failed to enhance prompt');
+  // Same hardening as the image path: a bounded timeout plus retries on
+  // transient failures. Without them a hung connection left the Enhance
+  // button spinning forever -- isEnhancing only clears when this settles.
+  const requestControl = createGeminiRequestSignal(undefined, GEMINI_TEXT_REQUEST_TIMEOUT_MS);
+  const signal = requestControl.signal;
+  let attempt = 0;
+  try {
+    while (true) {
+      let response: Response;
+      const releaseSlot = await acquireGeminiSlot();
+      try {
+        response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          body: requestBody,
+          signal,
+        });
+      } catch (err) {
+        releaseSlot();
+        if (signal?.aborted) {
+          if (requestControl.isTimeout()) {
+            throw new Error('Prompt enhancement timed out after 60 seconds', { cause: err });
+          }
+          throw abortError(signal);
+        }
+        if (attempt < 3 && err instanceof TypeError) {
+          await abortableDelay(retryDelayMs(attempt, null), signal);
+          attempt++;
+          continue;
+        }
+        throw err;
+      }
+      releaseSlot();
+
+      if (!response.ok) {
+        if (attempt < 3 && (response.status === 429 || response.status === 503)) {
+          const delay = retryDelayMs(attempt, response.headers.get('Retry-After'));
+          await abortableDelay(delay, signal);
+          attempt++;
+          continue;
+        }
+        const errorData = await response.json().catch(() => null);
+        throw new Error(errorData?.error?.message || 'Failed to enhance prompt');
+      }
+
+      const data = await response.json();
+      if (data.error) {
+        throw new Error(data.error.message);
+      }
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+
+      if (!text) {
+        throw new Error('No enhanced prompt was generated');
+      }
+
+      return text.trim();
+    }
+  } finally {
+    requestControl.cleanup();
   }
-
-  const data = await response.json();
-  const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-
-  if (!text) {
-    throw new Error('No enhanced prompt was generated');
-  }
-
-  return text.trim();
 }
